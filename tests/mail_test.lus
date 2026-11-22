@@ -1,5 +1,5 @@
 local ROOT = string.match(TEST_DIR, "^(.*)[/\\][^/\\]*$")
-pledge("load", "fs:read", "fs:write", "exec", "network")
+pledge("load", "fs:read", "network")
 package.path = `$ROOT/?.lus;$(package.path)`
 
 local mail = require("mail")
@@ -538,6 +538,13 @@ local function session(state, sock)
         catch sock:close()
     end })
     sock:settimeout(5)
+    if options.implicit then
+        -- A server of implicit TLS starts with the handshake.
+        if not sock:starttls(options.implicit) then
+            return
+        end
+        record.secure = true
+    end
     local function say(text)
         sock:send(text .. "\r\n")
     end
@@ -548,7 +555,7 @@ local function session(state, sock)
         return line
     end
     if options.silent then
-        sock:receive("*l")
+        sock:receive("*a")
         return
     end
     say(options.greeting or "220 fake.test ESMTP ready")
@@ -563,7 +570,10 @@ local function session(state, sock)
         if verb == "EHLO" and not options.no_ehlo then
             local lines = { "250-fake.test greets " .. sub(line, 6) }
             for _, extension in ipairs(options.extensions or DEFAULT_EXTENSIONS) do
-                lines[#lines + 1] = "250-" .. extension
+                -- A session that runs over TLS offers no second STARTTLS.
+                if extension ~= "STARTTLS" or not record.secure then
+                    lines[#lines + 1] = "250-" .. extension
+                end
             end
             lines[#lines] = gsub(lines[#lines], "^250%-", "250 ")
             say(concat(lines, "\r\n"))
@@ -571,10 +581,12 @@ local function session(state, sock)
             say("502 5.5.1 Command not implemented")
         elseif verb == "HELO" then
             say("250 fake.test")
-        elseif verb == "STARTTLS" and options.starttls then
+        elseif verb == "STARTTLS" and options.starttls and not record.secure then
             say("220 2.0.0 Ready to start TLS")
-            options.starttls(sock)
-            return
+            if not sock:starttls(options.starttls) then
+                return
+            end
+            record.secure = true
         elseif verb == "AUTH" then
             local mechanism, argument = match(line, "^AUTH (%S+) ?(.*)$")
             local good
@@ -657,9 +669,9 @@ end
 
 -- Serves a fake SMTP server on a free port while `body(state)` runs.
 local function serving(options, body)
-    local ok, server = catch network.tcp.bind("127.0.0.1", 0)
-    if not ok then
-        skip("cannot bind a local port: " .. tostring(server))
+    local server, bind_err = network.tcp.bind("127.0.0.1", 0)
+    if not server then
+        skip("cannot bind a local port: " .. tostring(bind_err))
     end
     local _, port = server:getsockname()
     local state = {
@@ -1110,17 +1122,37 @@ local function connection_failure_test()
         port = state.port
     end)
     local smtp <close> = mail.smtp({ host = "127.0.0.1", port = port, tls = false, timeout = 2 })
-    local err = raises(function() smtp:send(base()) end, "cannot connect")
-    assert(mail.iserror(err) and err.code == nil)
-    assert(not find(tostring(err), "mail%.lus"))
+    local err = raises(function() smtp:send(base()) end, "^mail: cannot connect to 127.0.0.1:%d+: Connection refused$")
+    assert(mail.iserror(err) and err.code == nil and err.timeout == nil)
 end
 
 local function timeout_test()
     serving({ silent = true }, function(state)
         local smtp <close> = client(state, { timeout = 0.1 })
         local err = raises(function() smtp:send(base()) end, "receive timeout")
-        assert(mail.iserror(err) and err.code == nil)
+        assert(mail.iserror(err) and err.code == nil and err.timeout == true)
+        -- The handshake of implicit TLS waits for the same silent server.
+        local secure <close> = client(state, { timeout = 0.1, tls = "implicit" })
+        err = raises(function() secure:send(base()) end, "TLS handshake timeout")
+        assert(mail.iserror(err) and err.timeout == true)
     end)
+end
+
+local function connect_timeout_test()
+    -- The timeout of the client reaches the connection itself.
+    local connect = network.tcp.connect
+    local seen
+    network.tcp.connect = function(host, port, options)
+        seen = options
+        return connect(host, port, options)
+    end
+    local sent, err = catch serving({}, function(state)
+        local smtp <close> = client(state, { timeout = 3 })
+        smtp:send(base())
+    end)
+    network.tcp.connect = connect
+    assert(sent, tostring(err))
+    assert(seen and seen.timeout == 3)
 end
 
 -- TLS -------------------------------------------------------------------------
@@ -1160,173 +1192,67 @@ AwEHoUQDQgAEM+hMaAM3QjoD1ukwDp7ssMlNHAB0cBr7Tm5/cABZvUz+o2YIRBiM
 -----END EC PRIVATE KEY-----
 ]]
 
-local function write_file(path, text)
-    local f <close> = assert(io.open(path, "w"))
-    f:write(text)
-end
-
-local function read_file(path)
-    local f <close> = io.open(path, "r")
-    return f and f:read("a") or ""
-end
-
-local function run(command_line)
-    local f = io.popen(command_line .. " 2>&1")
-    local out = f:read("a")
-    return f:close() == true, out
-end
-
-local function pause()
-    os.execute("sleep 0.05")
-end
-
-local function turns()
-    for _ = 1, 100 do
-        coroutine.yield()
-    end
-end
-
--- Copies bytes from one socket to the other until the first one ends.
-local function copy(source, sink)
-    while true do
-        local ok, bytes = catch source:receive(1)
-        if not ok or not bytes or #bytes == 0 then
-            break
-        end
-        if not catch sink:send(bytes) then
-            break
-        end
-    end
-    catch sink:close()
-end
-
--- The runtime has TLS for clients and for `network.serve`. The server side
--- of these tests is therefore `openssl s_server`, which sends the replies
--- that the test wrote to its input and prints what the client sends. The
--- fake server passes the bytes of a connection to it once TLS starts.
---
--- Runs `body(tls)` with `tls.connect(sock)`, which joins an accepted socket
--- to the TLS server, and `tls.transcript(needle)`, which returns what the
--- TLS server received once that holds `needle`.
-local function with_tls_server(replies, body)
-    if not run("openssl version") then
-        skip("openssl is not available")
-    end
-    local ok, probe = catch network.tcp.bind("127.0.0.1", 0)
-    if not ok then
-        skip("cannot bind a local port: " .. tostring(probe))
-    end
-    local _, port = probe:getsockname()
-    probe:close()
-    write_file("server.pem", CERT)
-    write_file("server.key", KEY)
-    local proc = io.popen(`exec openssl s_server -accept $(port) -cert server.pem -key server.key > received.txt 2> openssl.log`, "w")
-    proc:write(replies)
-    proc:flush()
-    local pipes = {}
-    local tls = {}
-    function tls.connect(sock)
-        local backend
-        for _ = 1, 100 do
-            local connected, result = catch network.tcp.connect("127.0.0.1", port)
-            if connected then
-                backend = result
-                break
-            end
-            pause()
-        end
-        if not backend then
-            error(`openssl s_server did not start: $(read_file("openssl.log"))`)
-        end
-        pipes[#pipes + 1] = detach(create(copy), backend, sock)
-        copy(sock, backend)
-    end
-    function tls.transcript(needle)
-        for _ = 1, 100 do
-            local received = read_file("received.txt")
-            if find(received, needle, 1, true) then
-                return received
-            end
-            -- The coroutines that pass the bytes on run while this one waits.
-            resume(detach(create(turns)))
-            pause()
-        end
-        error(`the TLS server never received $(needle): $(read_file("received.txt"))`)
-    end
-    local passed, err = catch body(tls)
-    for _, pipe in ipairs(pipes) do
-        coroutine.close(pipe)
-    end
-    os.execute(`pkill -f "s_server -accept $(port) "`)
-    proc:close()
-    if not passed then
-        error(err, 0)
-    end
-end
-
-local TLS_REPLIES = "250-tls.test\r\n250-AUTH PLAIN\r\n250 SIZE 100000\r\n"
-    .. "235 2.7.0 Authentication successful\r\n"
-    .. "250 2.1.0 Sender OK\r\n250 2.1.5 Recipient OK\r\n354 Go ahead\r\n250 2.0.0 Queued over TLS\r\n221 2.0.0 Bye\r\n"
+local SERVER_TLS = { server = true, cert = CERT, key = KEY }
 
 local function starttls_test()
-    with_tls_server(TLS_REPLIES, function(tls)
-        serving({ starttls = tls.connect, extensions = { "STARTTLS", "SIZE 100" } }, function(state)
-            local smtp = client(state, {
-                tls = "starttls", ca = CA, servername = "localhost", user = "ada", password = "secret",
-            })
-            local result = smtp:send(base({ text = ".dot\nover TLS" }))
-            assert(result.response == "Queued over TLS")
-            assert(#result.accepted == 1)
-            smtp:close()
-            -- The plain connection carried the first greeting and STARTTLS.
-            assert(verbs(state.commands) == "EHLO STARTTLS")
-            local received = tls.transcript("QUIT")
-            for _, needle in ipairs({
-                "EHLO client.test\r\n", "AUTH PLAIN AGFkYQBzZWNyZXQ=\r\n", "MAIL FROM:<shop@example.com> SIZE=",
-                "RCPT TO:<ada@example.com>\r\n", "DATA\r\n", "Subject: Welcome\r\n", "\r\n..dot\r\nover TLS\r\n.\r\n",
-            }) do
-                assert(find(received, needle, 1, true), "missing " .. needle)
-            end
-            -- The password went out after the handshake only.
-            assert(not find(concat(state.commands, "\n"), "AUTH", 1, true))
-        end)
+    serving({ starttls = SERVER_TLS, extensions = { "STARTTLS", "SIZE 100000", "AUTH PLAIN" } }, function(state)
+        local smtp = client(state, {
+            tls = "starttls", ca = CA, servername = "localhost", user = "ada", password = "secret",
+        })
+        local result = smtp:send(base({ text = ".dot\nover TLS" }))
+        assert(result.response == "Queued as 1")
+        assert(#result.accepted == 1)
+        -- A second message reuses the TLS connection.
+        smtp:send(base({ subject = "Again" }))
+        smtp:close()
+        local record = state.sessions[1]
+        assert(#state.sessions == 1 and record.secure and record.authenticated == "PLAIN")
+        -- The plain connection carried the first greeting and STARTTLS. The
+        -- client greets again after the handshake, then sends the password.
+        assert(verbs(record.commands) == "EHLO STARTTLS EHLO AUTH MAIL RCPT DATA RSET MAIL RCPT DATA QUIT", verbs(record.commands))
+        local message = state.messages[1]
+        assert(message.sender == "shop@example.com" and message.recipients[1] == "ada@example.com")
+        assert(find(message.mail, "SIZE=", 1, true))
+        assert(find(message.data, "Subject: Welcome\r\n", 1, true))
+        assert(find(concat(message.wire, "\r\n"), "\r\n..dot\r\nover TLS", 1, true))
+        assert(find(message.data, "\r\n.dot\r\nover TLS\r\n", 1, true))
     end)
 end
 
 local function implicit_tls_test()
-    with_tls_server("220 tls.test ESMTP\r\n" .. TLS_REPLIES, function(tls)
-        local ok, server = catch network.tcp.bind("127.0.0.1", 0)
-        assert(ok, tostring(server))
-        local _, port = server:getsockname()
-        local front = detach(create(function()
-            tls.connect(server:accept())
-        end))
-        local smtp = mail.smtp({
-            host = "127.0.0.1", port = port, tls = "implicit", ca = CA, servername = "localhost", timeout = 5,
-            user = "ada", password = "secret", name = "client.test",
+    serving({ implicit = SERVER_TLS }, function(state)
+        local smtp = client(state, {
+            tls = "implicit", ca = CA, servername = "localhost", user = "ada", password = "secret",
         })
-        local sent, result = catch smtp:send(base())
+        -- A message larger than one TLS record.
+        local text = rep("0123456789abcdef0123456789abcdef\n", 2000)
+        local result = smtp:send(base({ text = text }))
         smtp:close()
-        local read, received = catch tls.transcript("QUIT")
-        coroutine.close(front)
-        server:close()
-        assert(sent, tostring(result))
-        assert(result.response == "Queued over TLS")
-        assert(read, tostring(received))
-        assert(find(received, "EHLO client.test\r\nAUTH PLAIN AGFkYQBzZWNyZXQ=\r\nMAIL FROM:<shop@example.com> SIZE=", 1, true))
+        assert(result.response == "Queued as 1")
+        local record = state.sessions[1]
+        assert(record.secure and record.authenticated == "PLAIN")
+        assert(verbs(record.commands) == "EHLO AUTH MAIL RCPT DATA QUIT", verbs(record.commands))
+        assert(find(state.messages[1].data, gsub(text, "\n", "\r\n"), 1, true))
     end)
 end
 
 local function untrusted_certificate_test()
-    with_tls_server(TLS_REPLIES, function(tls)
-        serving({ starttls = tls.connect, extensions = { "STARTTLS" } }, function(state)
-            -- Without the `ca` option the client trusts the authorities of
-            -- the system, which never signed the test certificate.
-            local smtp <close> = client(state, { tls = "starttls", servername = "localhost", user = "ada", password = "secret" })
-            local err = raises(function() smtp:send(base()) end, "certificate verification failed")
-            assert(mail.iserror(err) and err.code == nil)
-            local other <close> = client(state, { tls = "starttls", ca = CA, servername = "other.test" })
-            raises(function() other:send(base()) end, "certificate verification failed for other.test")
-        end)
+    serving({ starttls = SERVER_TLS, extensions = { "STARTTLS", "AUTH PLAIN" } }, function(state)
+        -- Without the `ca` option the client trusts the authorities of
+        -- the system, which never signed the test certificate.
+        local smtp <close> = client(state, { tls = "starttls", servername = "localhost", user = "ada", password = "secret" })
+        local err = raises(function() smtp:send(base()) end, "certificate verification failed for localhost")
+        assert(mail.iserror(err) and err.code == nil and err.timeout == nil)
+        local other <close> = client(state, { tls = "starttls", ca = CA, servername = "other.test" })
+        raises(function() other:send(base()) end, "certificate verification failed for other.test")
+        -- No password went out.
+        assert(not find(concat(state.commands, "\n"), "AUTH", 1, true))
+        -- `verify = false` accepts the certificate.
+        local lax <close> = client(state, { tls = "starttls", verify = false, user = "ada", password = "secret" })
+        assert(lax:send(base()).response == "Queued as 1")
+    end)
+    serving({ implicit = SERVER_TLS }, function(state)
+        local smtp <close> = client(state, { tls = "implicit", servername = "localhost" })
+        raises(function() smtp:send(base()) end, "certificate verification failed for localhost")
     end)
 end

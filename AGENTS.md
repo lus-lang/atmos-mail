@@ -23,7 +23,7 @@ The tests of `mail.message` parse each message back into its headers and parts, 
 
 The tests of the client talk to a fake SMTP server in `tests/mail_test.lus`, which listens on a local port and records every command and message. They are skipped where the process may not bind one.
 
-The TLS tests use `openssl s_server` as the TLS end of the fake server, because the runtime has TLS for clients and for `network.serve` only. They are skipped where the `openssl` command is missing. The certificate and the private key in the test file were made for these tests and protect nothing.
+The TLS tests run `STARTTLS` and implicit TLS against the fake server, which starts TLS on its side with `starttls`. The certificate and the private key in the test file were made for these tests and protect nothing.
 
 ## Commands
 

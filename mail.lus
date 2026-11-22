@@ -70,11 +70,16 @@ local function fail(message, fields)
     error(setmetatable(err, MailError), 0)
 end
 
--- Raises the error of a socket call. The runtime may put the position of the
--- caller before its message.
+-- Raises the error of a socket call. `err` is the error object that a
+-- failed socket operation returned, whose code "timeout" sets the `timeout`
+-- field, or an error that a call raised, which may start with the position
+-- of its caller.
 local function network_fail(err)
     if getmetatable(err) == MailError then
         error(err, 0)
+    end
+    if type(err) == "table" then
+        fail(tostring(err), { timeout = err.code == "timeout" or nil })
     end
     fail((gsub(tostring(err), "^[^:\n]+:%d+: ", "")))
 end
@@ -89,6 +94,8 @@ end
 --- - `code`: the reply code of the server as an integer, such as `550`. It
 ---   is nil for a failure that is no reply: an invalid field, a failure of
 ---   the connection, or a timeout.
+--- - `timeout`: `true` when the connection, the TLS handshake, or a wait
+---   for the server ran out of the `timeout` of the client, or nil.
 --- - `enhanced`: the enhanced status code of the reply as a string, such as
 ---   `"5.1.1"`, or nil when the reply has none.
 --- - `command`: the SMTP command that the reply answers, such as `"RCPT TO"`,
@@ -757,11 +764,9 @@ local function read_reply(conn)
     local lines = {}
     local enhanced
     while true do
-        local ok, line, message = catch conn.sock:receive("*l", 8192)
-        if not ok then
-            network_fail(line)
-        elseif not line then
-            network_fail(message)
+        local line, err = conn.sock:receive("*l", 8192)
+        if not line then
+            network_fail(err)
         elseif #line == 0 then
             fail("the server closed the connection")
         end
@@ -783,11 +788,9 @@ local function read_reply(conn)
 end
 
 local function write(conn, data)
-    local ok, sent, message = catch conn.sock:send(data)
-    if not ok then
-        network_fail(sent)
-    elseif not sent then
-        network_fail(message)
+    local sent, err = conn.sock:send(data)
+    if not sent then
+        network_fail(err)
     end
 end
 
@@ -869,19 +872,21 @@ end
 
 -- Opens a connection and brings it to the state where it accepts a message.
 local function open(client)
-    local ok, sock
+    -- The timeout bounds the connection and the TLS handshake, then stays
+    -- on the socket as the timeout of every wait.
+    local sock, failure
     if client.tls == "implicit" then
-        local options = { servername = client.servername, ca = client.ca, verify = client.verify, timeout = client.timeout }
-        ok, sock = catch network.tls.connect(client.host, client.port, options)
+        sock, failure = network.tls.connect(client.host, client.port, {
+            servername = client.servername, ca = client.ca, verify = client.verify, timeout = client.timeout,
+        })
     else
-        ok, sock = catch network.tcp.connect(client.host, client.port)
+        sock, failure = network.tcp.connect(client.host, client.port, { timeout = client.timeout })
     end
-    if not ok then
-        network_fail(sock)
+    if not sock then
+        network_fail(failure)
     end
     local conn = { sock = sock }
     local ready, err = catch (function()
-        sock:settimeout(client.timeout)
         local code, text, enhanced = read_reply(conn)
         if code // 100 ~= 2 then
             fail(text, { code = code, enhanced = enhanced })
@@ -892,7 +897,8 @@ local function open(client)
                 fail("the server does not offer STARTTLS")
             end
             command(conn, "STARTTLS", "STARTTLS", 2)
-            local secured, reason = catch sock:starttls({
+            -- A failed handshake closes the socket.
+            local secured, reason = sock:starttls({
                 servername = client.servername, ca = client.ca, verify = client.verify,
             })
             if not secured then
@@ -1266,8 +1272,9 @@ local PORTS = { starttls = 587, implicit = 465, [false] = 25 }
 ---   whatever the server announces.
 --- - `name`: the name that the client gives in `EHLO`. It defaults to
 ---   `"localhost"`.
---- - `timeout`: the seconds that the TLS handshake and each wait for a reply
----   or for a send may take. It defaults to 30.
+--- - `timeout`: the seconds that the connection to the server, the TLS
+---   handshake, and each wait for a reply or for a send may take. It
+---   defaults to 30.
 --- - `max_connections`: the number of connections that the client may hold
 ---   open at once. It defaults to 4.
 --- - `servername`, `ca`, `verify`: the options of `network.tls` with these
