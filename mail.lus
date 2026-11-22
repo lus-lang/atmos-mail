@@ -1058,7 +1058,11 @@ end
 -- whether the message went out, then the result or the error.
 local function work(slot, job)
     local held <close> = slot
-    return catch deliver(slot, job)
+    -- The results go through locals. A call in the return of a function
+    -- with a <close> variable returns a wrong number of values in this
+    -- runtime.
+    local ok, result = catch deliver(slot, job)
+    return ok, result
 end
 
 -- Closes the coroutine of a `send` whose caller was cancelled.
