@@ -1,0 +1,44 @@
+-- The error objects of `mail` and the functions that raise them.
+
+local type, tostring, error = type, tostring, error
+local getmetatable, setmetatable = getmetatable, setmetatable
+local gsub from string
+
+local MailError = {}
+MailError.__index = MailError
+
+MailError.__tostring = function(err)
+    if err.code == nil then
+        return `mail: $(err.message)`
+    end
+
+    if err.enhanced then
+        return `mail: $(err.code) $(err.enhanced) $(err.message)`
+    end
+
+    return `mail: $(err.code) $(err.message)`
+end
+
+local function fail(message, fields)
+    local err = fields or {}
+    err.message = message
+    error(setmetatable(err, MailError), 0)
+end
+
+-- Raises the error of a socket call. `err` is the error object that a
+-- failed socket operation returned, whose code "timeout" sets the `timeout`
+-- field, or an error that a call raised, which may start with the position
+-- of its caller.
+local function network_fail(err)
+    if getmetatable(err) == MailError then
+        error(err, 0)
+    end
+
+    if type(err) == "table" then
+        fail(tostring(err), { timeout = err.code == "timeout" or nil })
+    end
+
+    fail((gsub(tostring(err), "^[^:\n]+:%d+: ", "")))
+end
+
+return { MailError = MailError, fail = fail, network_fail = network_fail }

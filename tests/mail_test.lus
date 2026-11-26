@@ -25,10 +25,12 @@ end
 -- Decodes the RFC 2047 encoded words of a header value.
 local function decode_words(value)
     value = gsub(value, "%?=%s+=%?", "?==?")
+
     return (gsub(value, "=%?UTF%-8%?([BQ])%?([^?]*)%?=", function(kind, payload)
         if kind == "B" then
             return b64_decode(payload)
         end
+
         return qp_decode((gsub(payload, "_", " ")))
     end))
 end
@@ -38,46 +40,55 @@ local function parse(raw)
     local head, body = match(raw, "^(.-)\r\n\r\n(.*)$")
     assert(head, "the entity has no blank line after its headers")
     local headers, order = {}, {}
+
     for _, line in ipairs(split((gsub(head, "\r\n([ \t])", "%1")), "\r\n")) do
         local name, value = match(line, "^([!-9;-~]+): ?(.*)$")
-        assert(name, "invalid header line: " .. line)
+        assert(name, `invalid header line: $line`)
         name = lower(name)
-        headers[name] = headers[name] and `$(headers[name])\n$(value)` or value
+        headers[name] = headers[name] and `$(headers[name])\n$value` or value
         order[#order + 1] = name
     end
+
     local entity = { headers = headers, order = order, head = head, body = body }
+
     if boundary = match(headers["content-type"] or "", 'boundary="([^"]+)"') then
-        local pieces = split("\r\n" .. body, "\r\n--" .. boundary)
+        local pieces = split(`\r\n$body`, `\r\n--$boundary`)
         assert(pieces[1] == "", "text before the first boundary")
         assert(match(pieces[#pieces], "^%-%-%s*$"), "no closing boundary")
         entity.boundary = boundary
         entity.parts = {}
+
         for i = 2, #pieces - 1 do
             assert(sub(pieces[i], 1, 2) == "\r\n")
             entity.parts[#entity.parts + 1] = parse(sub(pieces[i], 3))
         end
     end
+
     return entity
 end
 
 -- Returns the decoded content of a leaf entity as a string.
 local function content(entity)
     local encoding = entity.headers["content-transfer-encoding"]
+
     if encoding == "base64" then
         return b64_decode(entity.body)
     elseif encoding == "quoted-printable" then
         return qp_decode(entity.body)
     end
+
     return entity.body
 end
 
 local function longest_line(text)
     local longest = 0
+
     for _, line in ipairs(split(text, "\r\n")) do
         if #line > longest then
             longest = #line
         end
     end
+
     return longest
 end
 
@@ -88,10 +99,17 @@ local function assert_crlf(raw)
 end
 
 local function base(extra)
-    local fields = { sender = "shop@example.com", to = "ada@example.com", subject = "Welcome", text = "Hello Ada" }
+    local fields = {
+        sender = "shop@example.com",
+        to = "ada@example.com",
+        subject = "Welcome",
+        text = "Hello Ada",
+    }
+
     for name, value in pairs(extra or {}) do
         fields[name] = value
     end
+
     return fields
 end
 
@@ -120,7 +138,10 @@ local function date_test()
     assert(m.headers.date == "Thu, 02 Jul 2026 09:15:00 -0400")
     m = parse(mail.message(base()))
     assert(match(m.headers.date, "^%a%a%a, %d%d %a%a%a %d%d%d%d %d%d:%d%d:%d%d %+0000$"))
-    raises(function() mail.message(base({ date = "tomorrow" })) end, "date must be")
+
+    raises(function()
+        mail.message(base({ date = "tomorrow" }))
+    end, "date must be")
 end
 
 local function message_id_test()
@@ -132,11 +153,18 @@ local function message_id_test()
     assert(m.headers["message-id"] == "<order-42@shop.example.com>")
     m = parse(mail.message(base({ message_id = "<order-43@shop.example.com>" })))
     assert(m.headers["message-id"] == "<order-43@shop.example.com>")
-    raises(function() mail.message(base({ message_id = "a b@c" })) end, "invalid message_id")
+
+    raises(function()
+        mail.message(base({ message_id = "a b@c" }))
+    end, "invalid message_id")
 end
 
 local function bcc_test()
-    local raw = mail.message(base({ cc = "carol@example.com", bcc = { "hidden@example.com", "Boss <boss@example.com>" } }))
+    local raw = mail.message(
+        base(
+            { cc = "carol@example.com", bcc = { "hidden@example.com", "Boss <boss@example.com>" } }
+        )
+    )
     local m = parse(raw)
     assert(m.headers.cc == "carol@example.com")
     assert(m.headers.bcc == nil)
@@ -146,9 +174,15 @@ end
 local function display_name_test()
     local m = parse(mail.message(base({ sender = "Ada Lovelace <ada@example.com>" })))
     assert(m.headers["from"] == "Ada Lovelace <ada@example.com>")
-    m = parse(mail.message(base({ sender = { name = "Lovelace, Ada", address = "ada@example.com" } })))
+    m = parse(
+        mail.message(base({ sender = { name = "Lovelace, Ada", address = "ada@example.com" } }))
+    )
     assert(m.headers["from"] == '"Lovelace, Ada" <ada@example.com>')
-    m = parse(mail.message(base({ sender = { name = 'Ada "the first" \\ Lovelace', address = "ada@example.com" } })))
+    m = parse(
+        mail.message(
+            base({ sender = { name = 'Ada "the first" \\ Lovelace', address = "ada@example.com" } })
+        )
+    )
     assert(m.headers["from"] == '"Ada \\"the first\\" \\\\ Lovelace" <ada@example.com>')
     m = parse(mail.message(base({ sender = "Zoé Müller <zoe@example.com>" })))
     assert(m.headers["from"] == "=?UTF-8?Q?Zo=C3=A9_M=C3=BCller?= <zoe@example.com>")
@@ -161,23 +195,50 @@ local function address_forms_test()
         cc = { "dave@example.com", { name = "Eve", address = "eve@example.com" } },
         reply_to = "Support <help@example.com>",
     })))
-    assert(m.headers.to == '"Lovelace, Ada" <ada@example.com>, bob@example.com, Carol <carol@example.com>')
+    assert(
+        m.headers.to
+            == '"Lovelace, Ada" <ada@example.com>, bob@example.com, Carol <carol@example.com>'
+    )
     assert(m.headers.cc == "dave@example.com, Eve <eve@example.com>")
     assert(m.headers["reply-to"] == "Support <help@example.com>")
 end
 
 local function invalid_address_test()
     for _, bad in ipairs({ "nobody", "a@", "@b", "a b@example.com", "a@b@c", "<a@example.com" }) do
-        local err = raises(function() mail.message(base({ to = bad })) end, "invalid address")
+        local err = raises(function()
+            mail.message(base({ to = bad }))
+        end, "invalid address")
+
         assert(mail.iserror(err) and err.code == nil)
     end
-    raises(function() mail.message(base({ sender = "" })) end, "sender must hold one address")
-    raises(function() mail.message(base({ sender = "a@example.com, b@example.com" })) end, "sender must hold one address")
-    raises(function() mail.message({ to = "a@example.com" }) end, "sender must hold one address")
-    raises(function() mail.message(base({ to = 42 })) end, "to must be a string")
-    raises(function() mail.message(base({ sujbect = "typo" })) end, "unknown message field 'sujbect'")
-    raises(function() mail.message("text") end, "must be a table")
-    raises(function() mail.message({ ["from"] = "a@example.com", to = "b@example.com" }) end, "is its 'sender' field")
+
+    raises(function()
+        mail.message(base({ sender = "" }))
+    end, "sender must hold one address")
+
+    raises(function()
+        mail.message(base({ sender = "a@example.com, b@example.com" }))
+    end, "sender must hold one address")
+
+    raises(function()
+        mail.message({ to = "a@example.com" })
+    end, "sender must hold one address")
+
+    raises(function()
+        mail.message(base({ to = 42 }))
+    end, "to must be a string")
+
+    raises(function()
+        mail.message(base({ sujbect = "typo" }))
+    end, "unknown message field 'sujbect'")
+
+    raises(function()
+        mail.message("text")
+    end, "must be a table")
+
+    raises(function()
+        mail.message({ ["from"] = "a@example.com", to = "b@example.com" })
+    end, "is its 'sender' field")
 end
 
 local function q_subject_test()
@@ -193,16 +254,22 @@ local function b_subject_test()
 end
 
 local function long_encoded_subject_test()
-    for _, subject in ipairs({ rep("日本語のメール ", 20), rep("Crème brûlée à la carte ", 12), rep("😀", 70) }) do
+    for _, subject in ipairs({
+        rep("日本語のメール ", 20),
+        rep("Crème brûlée à la carte ", 12),
+        rep("😀", 70),
+    }) do
         local raw = mail.message(base({ subject = subject }))
         local m = parse(raw)
         local words = 0
+
         for word in string.gmatch(m.headers.subject, "%S+") do
             words = words + 1
             assert(#word <= 75, `an encoded word of $(#word) characters`)
             -- Each word holds whole characters, so each decodes alone.
             assert(#decode_words(word) > 0)
         end
+
         assert(words > 1)
         assert(decode_words(m.headers.subject) == subject)
         assert(longest_line(m.head) <= 78)
@@ -217,16 +284,18 @@ local function folding_test()
     assert(longest_line(m.head) <= 78)
     assert(find(m.head, "\r\n ", 1, true))
     local many = {}
+
     for i = 1, 30 do
         many[i] = `Recipient Number $i <recipient$i@example.com>`
     end
+
     m = parse(mail.message(base({ to = many })))
     assert(m.headers.to == concat(many, ", "))
     assert(longest_line(m.head) <= 78)
     -- A word longer than a line stays whole.
     local token = rep("x", 120)
-    m = parse(mail.message(base({ subject = `a $(token) b` })))
-    assert(m.headers.subject == `a $(token) b`)
+    m = parse(mail.message(base({ subject = `a $token b` })))
+    assert(m.headers.subject == `a $token b`)
 end
 
 local function custom_headers_test()
@@ -243,17 +312,25 @@ local function custom_headers_test()
     assert(m.headers["x-tag"] == "one\ntwo")
     assert(decode_words(m.headers["x-note"]) == "déjà vu" and m.headers["x-note"] ~= "déjà vu")
     local names = {}
+
     for _, name in ipairs(m.order) do
         if sub(name, 1, 2) == "x-" or name == "list-unsubscribe" then
             names[#names + 1] = name
         end
     end
+
     assert(concat(names, " ") == "list-unsubscribe x-campaign x-note x-tag x-tag")
+
     for _, name in ipairs({ "Subject", "bcc", "Content-Type", "MESSAGE-ID" }) do
-        raises(function() mail.message(base({ headers = { [name] = "x" } })) end, "is written from the fields")
+        raises(function()
+            mail.message(base({ headers = { [name] = "x" } }))
+        end, "is written from the fields")
     end
+
     for _, name in ipairs({ "X Space", "X:Colon", "", "X-Né" }) do
-        raises(function() mail.message(base({ headers = { [name] = "x" } })) end, "invalid header name")
+        raises(function()
+            mail.message(base({ headers = { [name] = "x" } }))
+        end, "invalid header name")
     end
 end
 
@@ -265,7 +342,7 @@ local function header_injection_test()
         { subject = "x\rBcc: thief@example.com" },
         { subject = "x\0y" },
         { sender = { name = evil, address = "a@example.com" } },
-        { sender = evil .. " <a@example.com>" },
+        { sender = `$evil <a@example.com>` },
         { to = "a@example.com\r\nRCPT TO:<thief@example.com>" },
         { to = { address = "a@example.com\n" } },
         { reply_to = evil },
@@ -276,11 +353,18 @@ local function header_injection_test()
         { attachments = { { data = "x", content_type = "text/plain\r\nX: y" } } },
         { attachments = { { data = "x", cid = "logo\r\nX: y" } } },
     }
+
     for i, extra in ipairs(cases) do
-        local err = raises(function() mail.message(base(extra)) end, "contains a line break")
-        assert(mail.iserror(err), "case " .. i)
+        local err = raises(function()
+            mail.message(base(extra))
+        end, "contains a line break")
+
+        assert(mail.iserror(err), `case $i`)
     end
-    raises(function() mail.message(base({ headers = { ["X-Note\r\nBcc"] = "x" } })) end, "invalid header name")
+
+    raises(function()
+        mail.message(base({ headers = { ["X-Note\r\nBcc"] = "x" } }))
+    end, "invalid header name")
 end
 
 local function alternative_test()
@@ -319,14 +403,22 @@ local function quoted_printable_test()
 end
 
 local function quoted_printable_long_line_test()
-    local text = concat({ rep("This sentence has no line break and goes on. ", 12), rep("é", 40), "=", rep("x", 74), "=é" })
+    local text = concat({
+        rep("This sentence has no line break and goes on. ", 12),
+        rep("é", 40),
+        "=",
+        rep("x", 74),
+        "=é",
+    })
     local m = parse(mail.message(base({ text = text })))
     assert(m.headers["content-transfer-encoding"] == "quoted-printable")
     assert(longest_line(m.body) <= 76)
+
     for _, line in ipairs(split(m.body, "\r\n")) do
         -- A soft line break never cuts an escape in two.
         assert(not match(sub(line, -3), "=%x=$") and not match(sub(line, -2), "==$"), line)
     end
+
     assert(content(m) == text .. "\r\n")
 end
 
@@ -350,27 +442,35 @@ end
 
 local function attachment_test()
     local data = vector.create(256 * 3)
+
     for i = 0, #data - 1 do
         vector.set(data, i, i % 256)
     end
+
     local raw = mail.message(base({ attachments = { { filename = "report.pdf", data = data } } }))
     assert_crlf(raw)
     local m = parse(raw)
     assert(match(m.headers["content-type"], "^multipart/mixed; boundary="))
     assert(#m.parts == 2)
-    assert(m.parts[1].headers["content-type"] == "text/plain; charset=utf-8" and m.parts[1].body == "Hello Ada")
+    assert(
+        m.parts[1].headers["content-type"] == "text/plain; charset=utf-8"
+            and m.parts[1].body == "Hello Ada"
+    )
     local a = m.parts[2]
     assert(a.headers["content-type"] == 'application/pdf; name="report.pdf"')
     assert(a.headers["content-transfer-encoding"] == "base64")
     assert(a.headers["content-disposition"] == 'attachment; filename="report.pdf"')
     assert(a.headers["content-id"] == nil)
     local lines = split(a.body, "\r\n")
+
     for i = 1, #lines - 1 do
         assert(#lines[i] == 76)
     end
+
     assert(#lines[#lines] > 0 and #lines[#lines] <= 76)
     local decoded = transcode(concat(lines), "base64", "binary")
     assert(#decoded == #data)
+
     for i = 0, #data - 1 do
         assert(vector.get(decoded, i) == i % 256)
     end
@@ -394,37 +494,62 @@ local function attachment_types_test()
     assert(content(m.parts[4]) == "a,b\n1,2\n")
     -- Content whose base64 fills its last line ends without an empty line.
     assert(#split(m.parts[5].body, "\r\n") == 2 and longest_line(m.parts[5].body) == 76)
-    raises(function() mail.message(base({ attachments = { { filename = "a" } } })) end, "data of attachment 1 must be")
-    raises(function() mail.message(base({ attachments = { { data = "x", content_type = "nonsense" } } })) end, "invalid content type")
-    raises(function() mail.message(base({ attachments = { "a.txt" } })) end, "attachment 1 must be a table")
+
+    raises(function()
+        mail.message(base({ attachments = { { filename = "a" } } }))
+    end, "data of attachment 1 must be")
+
+    raises(function()
+        mail.message(base({ attachments = { { data = "x", content_type = "nonsense" } } }))
+    end, "invalid content type")
+
+    raises(function()
+        mail.message(base({ attachments = { "a.txt" } }))
+    end, "attachment 1 must be a table")
 end
 
 -- Reads a parameter in the extended form of RFC 2231 back from a header.
 local function extended_parameter(header, name)
-    local whole = match(header, name .. "%*=UTF%-8''([^;]*)")
+    local whole = match(header, `$name%*=UTF%-8''([^;]*)`)
+
     if not whole then
         local sections = {}
         local i = 0
+
         while true do
-            local section = match(header, `$(name)%*$(i)%*=([^;]*)`)
+            local section = match(header, `$name%*$i%*=([^;]*)`)
+
             if not section then
                 break
             end
+
             sections[#sections + 1] = section
             i = i + 1
         end
+
         whole = match(concat(sections), "^UTF%-8''(.*)$")
     end
+
     return whole and transcode((gsub(whole, "%+", "%%2B")), "url", "utf-8")
 end
 
 local function filename_test()
-    local m = parse(mail.message(base({ attachments = { { filename = "résumé 2026.pdf", data = "x" } } })))
+    local m = parse(
+        mail.message(base({ attachments = { { filename = "résumé 2026.pdf", data = "x" } } }))
+    )
     local a = m.parts[2]
-    assert(a.headers["content-disposition"] == "attachment; filename*=UTF-8''r%C3%A9sum%C3%A9%202026.pdf")
+    assert(
+        a.headers["content-disposition"]
+            == "attachment; filename*=UTF-8''r%C3%A9sum%C3%A9%202026.pdf"
+    )
     assert(a.headers["content-type"] == "application/pdf; name*=UTF-8''r%C3%A9sum%C3%A9%202026.pdf")
-    m = parse(mail.message(base({ attachments = { { filename = 'my "best" file\\1.txt', data = "x" } } })))
-    assert(m.parts[2].headers["content-disposition"] == 'attachment; filename="my \\"best\\" file\\\\1.txt"')
+    m = parse(
+        mail.message(base({ attachments = { { filename = 'my "best" file\\1.txt', data = "x" } } }))
+    )
+    assert(
+        m.parts[2].headers["content-disposition"]
+            == 'attachment; filename="my \\"best\\" file\\\\1.txt"'
+    )
     local long = rep("отчёт за квартал ", 8) .. "итог.pdf"
     local raw = mail.message(base({ attachments = { { filename = long, data = "x" } } }))
     m = parse(raw)
@@ -450,7 +575,12 @@ local function inline_image_test()
     assert(match(m.headers["content-type"], "^multipart/alternative"))
     assert(m.parts[1].headers["content-type"] == "text/plain; charset=utf-8")
     local related = m.parts[2]
-    assert(match(related.headers["content-type"], '^multipart/related; boundary="[^"]+"; type="text/html"$'))
+    assert(
+        match(
+            related.headers["content-type"],
+            '^multipart/related; boundary="[^"]+"; type="text/html"$'
+        )
+    )
     assert(related.boundary ~= m.boundary)
     assert(#related.parts == 2)
     assert(related.parts[1].headers["content-type"] == "text/html; charset=utf-8")
@@ -459,6 +589,7 @@ local function inline_image_test()
     assert(image.headers["content-disposition"] == 'inline; filename="logo.png"')
     assert(image.headers["content-id"] == "<logo@shop>")
     assert(content(image) == "PNG")
+
     raises(function()
         mail.message(base({ html = "x", attachments = { { data = "x", cid = "a b" } } }))
     end, "invalid cid")
@@ -483,14 +614,22 @@ local function nested_structure_test()
     assert(related.parts[2].headers["content-id"] == "<a>")
     assert(related.parts[3].headers["content-id"] == "<b>")
     assert(m.parts[2].headers["content-disposition"] == 'attachment; filename="terms.pdf"')
-    local boundaries = { [m.boundary] = true, [alternative.boundary] = true, [related.boundary] = true }
+    local boundaries = {
+        [m.boundary] = true,
+        [alternative.boundary] = true,
+        [related.boundary] = true,
+    }
     local count = 0
+
     for _ in pairs(boundaries) do
         count = count + 1
     end
+
     assert(count == 3)
     -- Without an HTML body an image with a cid is an attachment.
-    m = parse(mail.message(base({ attachments = { { filename = "a.gif", data = "GIF", cid = "a" } } })))
+    m = parse(
+        mail.message(base({ attachments = { { filename = "a.gif", data = "GIF", cid = "a" } } }))
+    )
     assert(match(m.headers["content-type"], "^multipart/mixed"))
     assert(m.parts[2].headers["content-id"] == "<a>")
 end
@@ -506,14 +645,25 @@ local function smtp_options_test()
         { { host = "h", max_connections = 0 }, "max_connections must be" },
         { { host = "h", user = "ada" }, "password must be a string" },
         { { host = "h", password = "x" }, "user must be a string" },
-        { { host = "h", user = "ada", auth = "xoauth2", password = "x" }, "token must be a string" },
+        {
+            { host = "h", user = "ada", auth = "xoauth2", password = "x" },
+            "token must be a string",
+        },
         { { host = "h", user = "ada", auth = "cram-md5", password = "x" }, "auth must be" },
     }
+
     for _, case in ipairs(cases) do
-        local err = raises(function() mail.smtp(case[1]) end, case[2])
+        local err = raises(function()
+            mail.smtp(case[1])
+        end, case[2])
+
         assert(mail.iserror(err))
     end
-    raises(function() mail.smtp("smtp.example.com") end, "options must be a table")
+
+    raises(function()
+        mail.smtp("smtp.example.com")
+    end, "options must be a table")
+
     assert(not mail.iserror("text") and not mail.iserror({ message = "x" }))
 end
 
@@ -523,58 +673,81 @@ local function text_of(v)
     return vector.tostring(v, 0, #v, "lossy")
 end
 
-local DEFAULT_EXTENSIONS = { "SIZE 1000000", "8BITMIME", "SMTPUTF8", "ENHANCEDSTATUSCODES", "AUTH PLAIN LOGIN XOAUTH2" }
+local DEFAULT_EXTENSIONS = {
+    "SIZE 1000000",
+    "8BITMIME",
+    "SMTPUTF8",
+    "ENHANCEDSTATUSCODES",
+    "AUTH PLAIN LOGIN XOAUTH2",
+}
 
 local function session(state, sock)
     local options = state.options
     local record = { commands = {} }
     insert(state.sessions, record)
     state.open = state.open + 1
+
     if state.open > state.max_open then
         state.max_open = state.open
     end
-    local held <close> = setmetatable({}, { __close = function()
-        state.open = state.open - 1
-        catch sock:close()
-    end })
+
+    local held <close> = setmetatable({}, {
+        __close = function()
+            state.open = state.open - 1
+            catch sock:close()
+        end,
+    })
+
     sock:settimeout(5)
+
     if options.implicit then
         -- A server of implicit TLS starts with the handshake.
         if not sock:starttls(options.implicit) then
             return
         end
+
         record.secure = true
     end
+
     local function say(text)
-        sock:send(text .. "\r\n")
+        sock:send(`$text\r\n`)
     end
+
     local function hear()
         local line = text_of(sock:receive("*l"))
         insert(record.commands, line)
         insert(state.commands, line)
         return line
     end
+
     if options.silent then
         sock:receive("*a")
         return
     end
+
     say(options.greeting or "220 fake.test ESMTP ready")
     local message
     local served = 0
+
     while true do
         local line = hear()
+
         if line == "" then
             return
         end
+
         local verb = string.upper(match(line, "^(%a+)") or "")
+
         if verb == "EHLO" and not options.no_ehlo then
-            local lines = { "250-fake.test greets " .. sub(line, 6) }
+            local lines = { `250-fake.test greets $(sub(line, 6))` }
+
             for _, extension in ipairs(options.extensions or DEFAULT_EXTENSIONS) do
                 -- A session that runs over TLS offers no second STARTTLS.
                 if extension ~= "STARTTLS" or not record.secure then
-                    lines[#lines + 1] = "250-" .. extension
+                    lines[#lines + 1] = `250-$extension`
                 end
             end
+
             lines[#lines] = gsub(lines[#lines], "^250%-", "250 ")
             say(concat(lines, "\r\n"))
         elseif verb == "EHLO" then
@@ -583,13 +756,16 @@ local function session(state, sock)
             say("250 fake.test")
         elseif verb == "STARTTLS" and options.starttls and not record.secure then
             say("220 2.0.0 Ready to start TLS")
+
             if not sock:starttls(options.starttls) then
                 return
             end
+
             record.secure = true
         elseif verb == "AUTH" then
             local mechanism, argument = match(line, "^AUTH (%S+) ?(.*)$")
             local good
+
             if mechanism == "PLAIN" then
                 good = transcode(argument, "base64", "utf-8") == "\0ada\0secret"
             elseif mechanism == "LOGIN" then
@@ -600,11 +776,13 @@ local function session(state, sock)
                 good = user == "ada" and password == "secret"
             elseif mechanism == "XOAUTH2" then
                 good = transcode(argument, "base64", "utf-8") == "user=ada\1auth=Bearer token-1\1\1"
+
                 if not good then
                     say("334 eyJzdGF0dXMiOiI0MDEifQ==")
                     record.challenge_answer = text_of(sock:receive("*l"))
                 end
             end
+
             if good then
                 record.authenticated = mechanism
                 say("235 2.7.0 Authentication successful")
@@ -620,7 +798,8 @@ local function session(state, sock)
             end
         elseif verb == "RCPT" then
             local address = match(line, "<(.*)>")
-            if refusal = options.reject and options.reject[address] then
+
+            if refusal = options.reject?[address] then
                 say(refusal)
             else
                 insert(message.recipients, address)
@@ -630,30 +809,37 @@ local function session(state, sock)
             say("354 End data with <CR><LF>.<CR><LF>")
             local wire, lines = {}, {}
             local empty = 0
+
             while true do
                 local data = text_of(sock:receive("*l", 16 * 1024 * 1024))
                 empty = data == "" and empty + 1 or 0
+
                 if data == "." or empty > 10000 then
                     break
                 end
+
                 wire[#wire + 1] = data
                 lines[#lines + 1] = sub(data, 1, 1) == "." and sub(data, 2) or data
             end
+
             while state.stall do
                 coroutine.yield()
             end
+
             if options.reject_data then
                 say(options.reject_data)
             else
                 message.wire = wire
-                message.data = concat(lines, "\r\n") .. "\r\n"
+                message.data = `$(concat(lines, "\r\n"))\r\n`
                 insert(state.messages, message)
                 served = served + 1
                 say(`250 2.0.0 Queued as $(#state.messages)`)
+
                 if options.close_after and served >= options.close_after then
                     return
                 end
             end
+
             message = nil
         elseif verb == "RSET" then
             message = nil
@@ -670,47 +856,71 @@ end
 -- Serves a fake SMTP server on a free port while `body(state)` runs.
 local function serving(options, body)
     local server, bind_err = network.tcp.bind("127.0.0.1", 0)
+
     if not server then
-        skip("cannot bind a local port: " .. tostring(bind_err))
+        skip(`cannot bind a local port: $bind_err`)
     end
+
     local _, port = server:getsockname()
     local state = {
-        options = options, port = port, sessions = {}, commands = {}, messages = {},
-        open = 0, max_open = 0, stall = false,
+        options = options,
+        port = port,
+        sessions = {},
+        commands = {},
+        messages = {},
+        open = 0,
+        max_open = 0,
+        stall = false,
     }
     local sessions = {}
+
     local acceptor = detach(create(function()
         while true do
             local sock = server:accept()
+
             sessions[#sessions + 1] = detach(create(function()
                 catch session(state, sock)
             end))
         end
     end))
+
     local passed, err = catch body(state)
     coroutine.close(acceptor)
+
     for _, co in ipairs(sessions) do
         coroutine.close(co)
     end
+
     server:close()
+
     if not passed then
         error(err, 0)
     end
 end
 
 local function client(state, extra)
-    local options = { host = "127.0.0.1", port = state.port, tls = false, timeout = 5, name = "client.test" }
+    local options = {
+        host = "127.0.0.1",
+        port = state.port,
+        tls = false,
+        timeout = 5,
+        name = "client.test",
+    }
+
     for name, value in pairs(extra or {}) do
         options[name] = value
     end
+
     return mail.smtp(options)
 end
 
 local function verbs(commands)
     local out = {}
+
     for i, line in ipairs(commands) do
         out[i] = match(line, "^%a+")
     end
+
     return concat(out, " ")
 end
 
@@ -719,8 +929,14 @@ end
 local function send_test()
     serving({}, function(state)
         local smtp <close> = client(state)
-        local result = smtp:send(base({ cc = "Carol <carol@example.com>", html = "<p>Hello Ada</p>" }))
-        assert(#result.accepted == 2 and result.accepted[1] == "ada@example.com" and result.accepted[2] == "carol@example.com")
+        local result = smtp:send(
+            base({ cc = "Carol <carol@example.com>", html = "<p>Hello Ada</p>" })
+        )
+        assert(
+            #result.accepted == 2
+                and result.accepted[1] == "ada@example.com"
+                and result.accepted[2] == "carol@example.com"
+        )
         assert(#result.rejected == 0)
         assert(result.response == "Queued as 1")
         assert(verbs(state.commands) == "EHLO MAIL RCPT RCPT DATA")
@@ -731,7 +947,10 @@ local function send_test()
         local m = parse(message.data)
         assert(m.headers["message-id"] == result.message_id)
         assert(m.headers.subject == "Welcome" and #m.parts == 2)
-        assert(match(message.mail, "^MAIL FROM:<shop@example.com> SIZE=(%d+)$") == tostring(#message.data))
+        assert(
+            match(message.mail, "^MAIL FROM:<shop@example.com> SIZE=(%d+)$")
+                == tostring(#message.data)
+        )
     end)
 end
 
@@ -753,11 +972,13 @@ local function dot_stuffing_test()
         local m = parse(message.data)
         assert(m.body == ".leading dot\r\n..two dots\r\n.\r\nno dot\r\n. \r\n.\r\n")
         local stuffed = {}
+
         for _, line in ipairs(message.wire) do
             if sub(line, 1, 1) == "." then
                 stuffed[#stuffed + 1] = line
             end
         end
+
         assert(concat(stuffed, "|") == "..leading dot|...two dots|..|.. |..")
         -- A raw message whose first byte is a dot, without a final line end.
         smtp:send(".first\r\n.second", { sender = "a@example.com", to = "b@example.com" })
@@ -770,15 +991,25 @@ local function multiline_reply_test()
     local options = {
         greeting = "220-fake.test ESMTP\r\n220-Second line\r\n220 Ready",
         extensions = { "SIZE 5000", "PIPELINING", "8BITMIME" },
-        reject = { ["gone@example.com"] = "550-5.1.1 The mailbox is gone\r\n550-5.1.1 Ask the postmaster\r\n550 5.1.1 for a new address" },
+        reject = {
+            ["gone@example.com"] = "550-5.1.1 The mailbox is gone\r\n550-5.1.1 Ask the postmaster\r\n550 5.1.1 for a new address",
+        },
     }
+
     serving(options, function(state)
         local smtp <close> = client(state)
-        local err = raises(function() smtp:send(base({ to = "gone@example.com" })) end)
+
+        local err = raises(function()
+            smtp:send(base({ to = "gone@example.com" }))
+        end)
+
         assert(mail.iserror(err))
         assert(err.code == 550 and err.enhanced == "5.1.1" and err.command == "RCPT TO")
         assert(err.message == "The mailbox is gone\nAsk the postmaster\nfor a new address")
-        assert(tostring(err) == "mail: 550 5.1.1 The mailbox is gone\nAsk the postmaster\nfor a new address")
+        assert(
+            tostring(err)
+                == "mail: 550 5.1.1 The mailbox is gone\nAsk the postmaster\nfor a new address"
+        )
         -- The extensions of the last lines of the EHLO reply were read.
         smtp:send(base())
         assert(match(state.messages[1].mail, " SIZE=%d+$"))
@@ -811,8 +1042,13 @@ local function auth_login_test()
         local smtp <close> = client(state, { user = "ada", password = "secret" })
         smtp:send(base())
         assert(state.sessions[1].authenticated == "LOGIN")
-        assert(state.commands[2] == "AUTH LOGIN" and state.commands[3] == "YWRh" and state.commands[4] == "c2VjcmV0")
+        assert(
+            state.commands[2] == "AUTH LOGIN"
+                and state.commands[3] == "YWRh"
+                and state.commands[4] == "c2VjcmV0"
+        )
     end)
+
     serving({}, function(state)
         local smtp <close> = client(state, { user = "ada", password = "secret", auth = "login" })
         smtp:send(base())
@@ -826,9 +1062,14 @@ local function auth_xoauth2_test()
         smtp:send(base())
         assert(state.sessions[1].authenticated == "XOAUTH2")
     end)
+
     serving({}, function(state)
         local smtp <close> = client(state, { user = "ada", token = "expired" })
-        local err = raises(function() smtp:send(base()) end)
+
+        local err = raises(function()
+            smtp:send(base())
+        end)
+
         assert(err.code == 535 and err.enhanced == "5.7.8" and err.command == "AUTH")
         assert(state.sessions[1].challenge_answer == "")
         assert(#state.messages == 0)
@@ -838,46 +1079,95 @@ end
 local function auth_failure_test()
     serving({}, function(state)
         local smtp <close> = client(state, { user = "ada", password = "wrong" })
-        local err = raises(function() smtp:send(base()) end, "mail: 535 5.7.8 Authentication credentials invalid")
-        assert(mail.iserror(err) and err.code == 535 and err.enhanced == "5.7.8" and err.command == "AUTH")
+
+        local err = raises(function()
+            smtp:send(base())
+        end, "mail: 535 5.7.8 Authentication credentials invalid")
+
+        assert(
+            mail.iserror(err)
+                and err.code == 535
+                and err.enhanced == "5.7.8"
+                and err.command == "AUTH"
+        )
         assert(verbs(state.commands) == "EHLO AUTH")
+
         -- The failed connection left the pool, so the next send opens one.
-        raises(function() smtp:send(base()) end, "535")
+        raises(function()
+            smtp:send(base())
+        end, "535")
+
         assert(#state.sessions == 2)
     end)
+
     serving({ extensions = { "AUTH CRAM-MD5" } }, function(state)
         local smtp <close> = client(state, { user = "ada", password = "secret" })
-        local err = raises(function() smtp:send(base()) end, "offers neither AUTH PLAIN nor AUTH LOGIN")
+
+        local err = raises(function()
+            smtp:send(base())
+        end, "offers neither AUTH PLAIN nor AUTH LOGIN")
+
         assert(err.code == nil)
         assert(verbs(state.commands) == "EHLO")
     end)
 end
 
 local function partial_rejection_test()
-    local options = { reject = {
-        ["gone@example.com"] = "550 5.1.1 No such user",
-        ["full@example.com"] = "452 4.2.2 Mailbox full",
-    } }
+    local options = {
+        reject = {
+            ["gone@example.com"] = "550 5.1.1 No such user",
+            ["full@example.com"] = "452 4.2.2 Mailbox full",
+        },
+    }
+
     serving(options, function(state)
         local smtp <close> = client(state)
-        local result = smtp:send(base({ to = { "ada@example.com", "gone@example.com", "full@example.com", "bob@example.com" } }))
+        local result = smtp:send(base({
+            to = {
+                "ada@example.com",
+                "gone@example.com",
+                "full@example.com",
+                "bob@example.com",
+            },
+        }))
         assert(concat(result.accepted, " ") == "ada@example.com bob@example.com")
         assert(#result.rejected == 2)
         local first, second = result.rejected[1], result.rejected[2]
-        assert(first.address == "gone@example.com" and first.code == 550 and first.enhanced == "5.1.1")
+        assert(
+            first.address == "gone@example.com" and first.code == 550 and first.enhanced == "5.1.1"
+        )
         assert(first.message == "No such user" and mail.iserror(first))
-        assert(second.address == "full@example.com" and second.code == 452 and second.enhanced == "4.2.2")
+        assert(
+            second.address == "full@example.com"
+                and second.code == 452
+                and second.enhanced == "4.2.2"
+        )
         assert(tostring(second) == "mail: 452 4.2.2 Mailbox full")
         assert(concat(state.messages[1].recipients, " ") == "ada@example.com bob@example.com")
     end)
 end
 
 local function total_rejection_test()
-    local options = { reject = { ["gone@example.com"] = "550 5.1.1 No such user", ["x@example.com"] = "550 Denied" } }
+    local options = {
+        reject = {
+            ["gone@example.com"] = "550 5.1.1 No such user",
+            ["x@example.com"] = "550 Denied",
+        },
+    }
+
     serving(options, function(state)
         local smtp <close> = client(state)
-        local err = raises(function() smtp:send(base({ to = "gone@example.com", cc = "x@example.com" })) end)
-        assert(mail.iserror(err) and err.code == 550 and err.enhanced == "5.1.1" and err.message == "No such user")
+
+        local err = raises(function()
+            smtp:send(base({ to = "gone@example.com", cc = "x@example.com" }))
+        end)
+
+        assert(
+            mail.iserror(err)
+                and err.code == 550
+                and err.enhanced == "5.1.1"
+                and err.message == "No such user"
+        )
         assert(#err.rejected == 2 and err.rejected[2].address == "x@example.com")
         assert(err.rejected[2].enhanced == nil and tostring(err.rejected[2]) == "mail: 550 Denied")
         assert(#state.messages == 0)
@@ -891,7 +1181,11 @@ end
 local function sender_rejection_test()
     serving({ reject_sender = "553 5.1.8 Sender domain does not exist" }, function(state)
         local smtp <close> = client(state)
-        local err = raises(function() smtp:send(base()) end)
+
+        local err = raises(function()
+            smtp:send(base())
+        end)
+
         assert(err.code == 553 and err.enhanced == "5.1.8" and err.command == "MAIL FROM")
         assert(verbs(state.commands) == "EHLO MAIL RSET")
     end)
@@ -900,7 +1194,11 @@ end
 local function content_rejection_test()
     serving({ reject_data = "554 5.7.1 Message rejected as spam" }, function(state)
         local smtp <close> = client(state)
-        local err = raises(function() smtp:send(base()) end)
+
+        local err = raises(function()
+            smtp:send(base())
+        end)
+
         assert(err.code == 554 and err.enhanced == "5.7.1" and err.command == "DATA")
         assert(err.message == "Message rejected as spam")
     end)
@@ -909,7 +1207,11 @@ end
 local function greeting_rejection_test()
     serving({ greeting = "421 4.3.2 Service not available" }, function(state)
         local smtp <close> = client(state)
-        local err = raises(function() smtp:send(base()) end)
+
+        local err = raises(function()
+            smtp:send(base())
+        end)
+
         assert(err.code == 421 and err.enhanced == "4.3.2" and err.command == nil)
         assert(#state.commands <= 1)
     end)
@@ -918,15 +1220,23 @@ end
 local function reuse_test()
     serving({}, function(state)
         local smtp = client(state)
+
         for i = 1, 3 do
-            smtp:send(base({ subject = "Message " .. i }))
+            smtp:send(base({ subject = `Message $i` }))
         end
+
         assert(#state.sessions == 1 and #state.messages == 3)
-        assert(verbs(state.commands) == "EHLO MAIL RCPT DATA RSET MAIL RCPT DATA RSET MAIL RCPT DATA")
+        assert(
+            verbs(state.commands) == "EHLO MAIL RCPT DATA RSET MAIL RCPT DATA RSET MAIL RCPT DATA"
+        )
         smtp:close()
         assert(state.commands[#state.commands] == "QUIT")
         smtp:close()
-        local err = raises(function() smtp:send(base()) end, "the client is closed")
+
+        local err = raises(function()
+            smtp:send(base())
+        end, "the client is closed")
+
         assert(mail.iserror(err))
     end)
 end
@@ -946,17 +1256,21 @@ end
 -- Sends `count` messages from as many detached coroutines and waits for all.
 local function send_together(smtp, count)
     local senders = {}
+
     for i = 1, count do
         senders[i] = detach(create(function()
-            return smtp:send(base({ subject = "Message " .. i }))
+            return smtp:send(base({ subject = `Message $i` }))
         end))
     end
+
     local results = {}
+
     for i, sender in ipairs(senders) do
         local ok, result = resume(sender)
         assert(ok, tostring(result))
         results[i] = result
     end
+
     return results
 end
 
@@ -968,11 +1282,13 @@ local function pool_test()
         assert(#state.sessions == 2, #state.sessions)
         assert(state.max_open == 2)
         local subjects = {}
+
         for _, message in ipairs(state.messages) do
             subjects[parse(message.data).headers.subject] = true
         end
+
         for i = 1, 7 do
-            assert(subjects["Message " .. i])
+            assert(subjects[`Message $i`])
         end
     end)
 end
@@ -982,8 +1298,12 @@ local function single_connection_test()
         local smtp <close> = client(state, { max_connections = 1 })
         send_together(smtp, 4)
         assert(#state.sessions == 1 and state.max_open == 1 and #state.messages == 4)
+
         -- A send from the main chunk waits for the pool as well.
-        local busy = detach(create(function() return smtp:send(base()) end))
+        local busy = detach(create(function()
+            return smtp:send(base())
+        end))
+
         smtp:send(base())
         assert(resume(busy))
         assert(#state.sessions == 1 and #state.messages == 6)
@@ -994,12 +1314,17 @@ local function cancel_test()
     serving({}, function(state)
         local smtp <close> = client(state, { max_connections = 1 })
         state.stall = true
-        local sender = detach(create(function() return smtp:send(base()) end))
+
+        local sender = detach(create(function()
+            return smtp:send(base())
+        end))
+
         resume(detach(create(function()
             while #state.commands < 4 do
                 coroutine.yield()
             end
         end)))
+
         coroutine.close(sender)
         state.stall = false
         -- The cancelled send gave its place back, so this one opens a
@@ -1012,12 +1337,17 @@ end
 local function size_limit_test()
     serving({ extensions = { "SIZE 2000" } }, function(state)
         local smtp <close> = client(state)
-        local err = raises(function() smtp:send(base({ text = rep("0123456789\n", 300) })) end, "exceeds the limit of 2000 bytes")
+
+        local err = raises(function()
+            smtp:send(base({ text = rep("0123456789\n", 300) }))
+        end, "exceeds the limit of 2000 bytes")
+
         assert(err.code == 552 and err.enhanced == "5.3.4")
         assert(verbs(state.commands) == "EHLO RSET")
         smtp:send(base())
         assert(#state.messages == 1 and #state.sessions == 1)
     end)
+
     serving({ extensions = { "SIZE 0" } }, function(state)
         local smtp <close> = client(state)
         smtp:send(base({ text = rep("0123456789\n", 300) }))
@@ -1029,19 +1359,41 @@ local function raw_message_test()
     serving({}, function(state)
         local smtp <close> = client(state)
         local raw = "From: a@example.com\nmessage-id: <raw-1@example.com>\nSubject: Raw\n\nline one\rline two\n.\nQUIT\n"
-        local result = smtp:send(raw, { sender = "a@example.com", to = { "b@example.com", "c@example.com" } })
+        local result = smtp:send(raw, {
+            sender = "a@example.com",
+            to = { "b@example.com", "c@example.com" },
+        })
         assert(result.message_id == "<raw-1@example.com>")
         assert(concat(result.accepted, " ") == "b@example.com c@example.com")
         local message = state.messages[1]
         -- Bare line ends became CRLF, so the lone dot is content.
-        assert(message.data == "From: a@example.com\r\nmessage-id: <raw-1@example.com>\r\nSubject: Raw\r\n\r\nline one\r\nline two\r\n.\r\nQUIT\r\n")
+        assert(
+            message.data
+                == "From: a@example.com\r\nmessage-id: <raw-1@example.com>\r\nSubject: Raw\r\n\r\nline one\r\nline two\r\n.\r\nQUIT\r\n"
+        )
         assert(message.mail == `MAIL FROM:<a@example.com> SIZE=$(#message.data + 1)`)
         assert(verbs(state.commands) == "EHLO MAIL RCPT RCPT DATA")
-        raises(function() smtp:send(raw) end, "the envelope has no sender")
-        raises(function() smtp:send(raw, { sender = "a@example.com" }) end, "the message has no recipient")
-        raises(function() smtp:send(raw, { sender = "a@example.com", to = "b@example.com\r\nDATA" }) end, "contains a line break")
-        raises(function() smtp:send(42) end, "must be a table, a string, or a vector")
-        result = smtp:send("Subject: No id\r\n\r\nMessage-ID: <body@example.com>\r\n", { sender = "a@example.com", to = "b@example.com" })
+
+        raises(function()
+            smtp:send(raw)
+        end, "the envelope has no sender")
+
+        raises(function()
+            smtp:send(raw, { sender = "a@example.com" })
+        end, "the message has no recipient")
+
+        raises(function()
+            smtp:send(raw, { sender = "a@example.com", to = "b@example.com\r\nDATA" })
+        end, "contains a line break")
+
+        raises(function()
+            smtp:send(42)
+        end, "must be a table, a string, or a vector")
+
+        result = smtp:send("Subject: No id\r\n\r\nMessage-ID: <body@example.com>\r\n", {
+            sender = "a@example.com",
+            to = "b@example.com",
+        })
         assert(result.message_id == nil)
     end)
 end
@@ -1054,20 +1406,29 @@ local function eight_bit_test()
         assert(match(state.messages[1].mail, " BODY=8BITMIME$"))
         assert(find(state.messages[1].data, "Café", 1, true))
         -- A raw vector may hold bytes that are no UTF-8.
-        local bytes = vector.fromstring("Subject: Latin\r\nMessage-ID: <v@example.com>\r\n\r\n?\n.x\r\n")
+        local bytes = vector.fromstring(
+            "Subject: Latin\r\nMessage-ID: <v@example.com>\r\n\r\n?\n.x\r\n"
+        )
         local mark = vector.find(bytes, "?")
         vector.set(bytes, mark, 0xE9)
         local result = smtp:send(bytes, envelope)
         assert(result.message_id == "<v@example.com>")
         assert(match(state.messages[2].mail, " BODY=8BITMIME$"))
-        assert(concat(state.messages[2].wire, "|") == "Subject: Latin|Message-ID: <v@example.com>||\u{FFFD}|..x")
+        assert(
+            concat(state.messages[2].wire, "|")
+                == "Subject: Latin|Message-ID: <v@example.com>||\u{FFFD}|..x"
+        )
         -- A message that mail.message built is ASCII, so it needs no flag.
         smtp:send(base({ text = "Café", subject = "Café" }))
         assert(not find(state.messages[3].mail, "BODY", 1, true))
     end)
+
     serving({ extensions = {} }, function(state)
         local smtp <close> = client(state)
-        smtp:send("Subject: Raw\r\n\r\nCafé\r\n", { sender = "a@example.com", to = "b@example.com" })
+        smtp:send(
+            "Subject: Raw\r\n\r\nCafé\r\n",
+            { sender = "a@example.com", to = "b@example.com" }
+        )
         assert(state.messages[1].mail == "MAIL FROM:<a@example.com>")
     end)
 end
@@ -1082,9 +1443,14 @@ local function smtputf8_test()
         smtp:send(base())
         assert(not find(state.messages[2].mail, "SMTPUTF8", 1, true))
     end)
+
     serving({ extensions = { "8BITMIME" } }, function(state)
         local smtp <close> = client(state)
-        local err = raises(function() smtp:send(base({ to = "zoé@example.com" })) end, "does not offer SMTPUTF8")
+
+        local err = raises(function()
+            smtp:send(base({ to = "zoé@example.com" }))
+        end, "does not offer SMTPUTF8")
+
         assert(err.code == nil and #state.messages == 0)
     end)
 end
@@ -1092,16 +1458,33 @@ end
 local function envelope_test()
     serving({}, function(state)
         local smtp <close> = client(state)
-        local result = smtp:send(base(), { sender = "Bounces <bounce+42@example.com>", to = "archive@example.com" })
+        local result = smtp:send(base(), {
+            sender = "Bounces <bounce+42@example.com>",
+            to = "archive@example.com",
+        })
         assert(state.messages[1].sender == "bounce+42@example.com")
         assert(concat(result.accepted, " ") == "archive@example.com")
         assert(parse(state.messages[1].data).headers.to == "ada@example.com")
-        raises(function() smtp:send(base(), { sender = "a@example.com, b@example.com" }) end, "must hold one address")
-        raises(function() smtp:send(base(), "a@example.com") end, "the envelope must be a table")
+
+        raises(function()
+            smtp:send(base(), { sender = "a@example.com, b@example.com" })
+        end, "must hold one address")
+
+        raises(function()
+            smtp:send(base(), "a@example.com")
+        end, "the envelope must be a table")
+
         local fields = base()
         fields.to = nil
-        raises(function() smtp:send(fields) end, "the message has no recipient")
-        raises(function() smtp:send(base({ subject = "x\r\ny" })) end, "contains a line break")
+
+        raises(function()
+            smtp:send(fields)
+        end, "the message has no recipient")
+
+        raises(function()
+            smtp:send(base({ subject = "x\r\ny" }))
+        end, "contains a line break")
+
         assert(#state.sessions == 1)
     end)
 end
@@ -1109,7 +1492,11 @@ end
 local function starttls_required_test()
     serving({}, function(state)
         local smtp <close> = client(state, { tls = "starttls", user = "ada", password = "secret" })
-        local err = raises(function() smtp:send(base()) end, "the server does not offer STARTTLS")
+
+        local err = raises(function()
+            smtp:send(base())
+        end, "the server does not offer STARTTLS")
+
         assert(mail.iserror(err) and err.code == nil)
         -- Nothing but the greeting of the client went over the plain connection.
         assert(verbs(state.commands) == "EHLO")
@@ -1118,22 +1505,36 @@ end
 
 local function connection_failure_test()
     local port
+
     serving({}, function(state)
         port = state.port
     end)
+
     local smtp <close> = mail.smtp({ host = "127.0.0.1", port = port, tls = false, timeout = 2 })
-    local err = raises(function() smtp:send(base()) end, "^mail: cannot connect to 127.0.0.1:%d+: Connection refused$")
+
+    local err = raises(function()
+        smtp:send(base())
+    end, "^mail: cannot connect to 127.0.0.1:%d+: Connection refused$")
+
     assert(mail.iserror(err) and err.code == nil and err.timeout == nil)
 end
 
 local function timeout_test()
     serving({ silent = true }, function(state)
         local smtp <close> = client(state, { timeout = 0.1 })
-        local err = raises(function() smtp:send(base()) end, "receive timeout")
+
+        local err = raises(function()
+            smtp:send(base())
+        end, "receive timeout")
+
         assert(mail.iserror(err) and err.code == nil and err.timeout == true)
         -- The handshake of implicit TLS waits for the same silent server.
         local secure <close> = client(state, { timeout = 0.1, tls = "implicit" })
-        err = raises(function() secure:send(base()) end, "TLS handshake timeout")
+
+        err = raises(function()
+            secure:send(base())
+        end, "TLS handshake timeout")
+
         assert(mail.iserror(err) and err.timeout == true)
     end)
 end
@@ -1142,14 +1543,17 @@ local function connect_timeout_test()
     -- The timeout of the client reaches the connection itself.
     local connect = network.tcp.connect
     local seen
+
     network.tcp.connect = function(host, port, options)
         seen = options
         return connect(host, port, options)
     end
+
     local sent, err = catch serving({}, function(state)
         local smtp <close> = client(state, { timeout = 3 })
         smtp:send(base())
     end)
+
     network.tcp.connect = connect
     assert(sent, tostring(err))
     assert(seen and seen.timeout == 3)
@@ -1195,34 +1599,51 @@ AwEHoUQDQgAEM+hMaAM3QjoD1ukwDp7ssMlNHAB0cBr7Tm5/cABZvUz+o2YIRBiM
 local SERVER_TLS = { server = true, cert = CERT, key = KEY }
 
 local function starttls_test()
-    serving({ starttls = SERVER_TLS, extensions = { "STARTTLS", "SIZE 100000", "AUTH PLAIN" } }, function(state)
-        local smtp = client(state, {
-            tls = "starttls", ca = CA, servername = "localhost", user = "ada", password = "secret",
-        })
-        local result = smtp:send(base({ text = ".dot\nover TLS" }))
-        assert(result.response == "Queued as 1")
-        assert(#result.accepted == 1)
-        -- A second message reuses the TLS connection.
-        smtp:send(base({ subject = "Again" }))
-        smtp:close()
-        local record = state.sessions[1]
-        assert(#state.sessions == 1 and record.secure and record.authenticated == "PLAIN")
-        -- The plain connection carried the first greeting and STARTTLS. The
-        -- client greets again after the handshake, then sends the password.
-        assert(verbs(record.commands) == "EHLO STARTTLS EHLO AUTH MAIL RCPT DATA RSET MAIL RCPT DATA QUIT", verbs(record.commands))
-        local message = state.messages[1]
-        assert(message.sender == "shop@example.com" and message.recipients[1] == "ada@example.com")
-        assert(find(message.mail, "SIZE=", 1, true))
-        assert(find(message.data, "Subject: Welcome\r\n", 1, true))
-        assert(find(concat(message.wire, "\r\n"), "\r\n..dot\r\nover TLS", 1, true))
-        assert(find(message.data, "\r\n.dot\r\nover TLS\r\n", 1, true))
-    end)
+    serving(
+        { starttls = SERVER_TLS, extensions = { "STARTTLS", "SIZE 100000", "AUTH PLAIN" } },
+        function(state)
+            local smtp = client(state, {
+                tls = "starttls",
+                ca = CA,
+                servername = "localhost",
+                user = "ada",
+                password = "secret",
+            })
+            local result = smtp:send(base({ text = ".dot\nover TLS" }))
+            assert(result.response == "Queued as 1")
+            assert(#result.accepted == 1)
+            -- A second message reuses the TLS connection.
+            smtp:send(base({ subject = "Again" }))
+            smtp:close()
+            local record = state.sessions[1]
+            assert(#state.sessions == 1 and record.secure and record.authenticated == "PLAIN")
+            -- The plain connection carried the first greeting and STARTTLS. The
+            -- client greets again after the handshake, then sends the password.
+            assert(
+                verbs(record.commands)
+                    == "EHLO STARTTLS EHLO AUTH MAIL RCPT DATA RSET MAIL RCPT DATA QUIT",
+                verbs(record.commands)
+            )
+            local message = state.messages[1]
+            assert(
+                message.sender == "shop@example.com" and message.recipients[1] == "ada@example.com"
+            )
+            assert(find(message.mail, "SIZE=", 1, true))
+            assert(find(message.data, "Subject: Welcome\r\n", 1, true))
+            assert(find(concat(message.wire, "\r\n"), "\r\n..dot\r\nover TLS", 1, true))
+            assert(find(message.data, "\r\n.dot\r\nover TLS\r\n", 1, true))
+        end
+    )
 end
 
 local function implicit_tls_test()
     serving({ implicit = SERVER_TLS }, function(state)
         local smtp = client(state, {
-            tls = "implicit", ca = CA, servername = "localhost", user = "ada", password = "secret",
+            tls = "implicit",
+            ca = CA,
+            servername = "localhost",
+            user = "ada",
+            password = "secret",
         })
         -- A message larger than one TLS record.
         local text = rep("0123456789abcdef0123456789abcdef\n", 2000)
@@ -1240,19 +1661,44 @@ local function untrusted_certificate_test()
     serving({ starttls = SERVER_TLS, extensions = { "STARTTLS", "AUTH PLAIN" } }, function(state)
         -- Without the `ca` option the client trusts the authorities of
         -- the system, which never signed the test certificate.
-        local smtp <close> = client(state, { tls = "starttls", servername = "localhost", user = "ada", password = "secret" })
-        local err = raises(function() smtp:send(base()) end, "certificate verification failed for localhost")
+        local smtp <close> = client(state, {
+            tls = "starttls",
+            servername = "localhost",
+            user = "ada",
+            password = "secret",
+        })
+
+        local err = raises(function()
+            smtp:send(base())
+        end, "certificate verification failed for localhost")
+
         assert(mail.iserror(err) and err.code == nil and err.timeout == nil)
-        local other <close> = client(state, { tls = "starttls", ca = CA, servername = "other.test" })
-        raises(function() other:send(base()) end, "certificate verification failed for other.test")
+        local other <close> = client(
+            state,
+            { tls = "starttls", ca = CA, servername = "other.test" }
+        )
+
+        raises(function()
+            other:send(base())
+        end, "certificate verification failed for other.test")
+
         -- No password went out.
         assert(not find(concat(state.commands, "\n"), "AUTH", 1, true))
         -- `verify = false` accepts the certificate.
-        local lax <close> = client(state, { tls = "starttls", verify = false, user = "ada", password = "secret" })
+        local lax <close> = client(state, {
+            tls = "starttls",
+            verify = false,
+            user = "ada",
+            password = "secret",
+        })
         assert(lax:send(base()).response == "Queued as 1")
     end)
+
     serving({ implicit = SERVER_TLS }, function(state)
         local smtp <close> = client(state, { tls = "implicit", servername = "localhost" })
-        raises(function() smtp:send(base()) end, "certificate verification failed for localhost")
+
+        raises(function()
+            smtp:send(base())
+        end, "certificate verification failed for localhost")
     end)
 end

@@ -6,20 +6,24 @@
 --- message to an SMTP server with STARTTLS or implicit TLS and with the
 --- `PLAIN`, `LOGIN`, or `XOAUTH2` authentication mechanism.
 ---
---- The following example sends a welcome message with a text body and an HTML
---- body through a submission server.
+--- The following example sends a receipt with a text body, an HTML body, and
+--- a PDF attachment through a submission server.
 ---
 --- ```lus nocheck
 --- local mail = require("https://atmosp.here/2.0/mail.lus")
+---
 --- local smtp = mail.smtp({ host = "smtp.example.com", user = user, password = password })
+---
 --- local result = smtp:send({
 ---     sender = "Shop <shop@example.com>",
----     to = "ada@example.com",
----     subject = "Welcome",
----     text = "Hello Ada",
----     html = "<p>Hello Ada</p>",
+---     to = "Ada Lovelace <ada@example.com>",
+---     subject = "Your receipt",
+---     text = "Thank you for your order.",
+---     html = "<p>Thank you for your order.</p>",
+---     attachments = { { filename = "receipt.pdf", data = pdf } },
 --- })
---- print(result.message_id, #result.accepted)
+---
+--- print(result.message_id, #result.accepted, #result.rejected)
 --- smtp:close()
 --- ```
 ---
@@ -32,6 +36,9 @@
 --- the server that reports a failure adds its `code` and its `enhanced`
 --- status code. `mail.iserror` recognizes these objects.
 ---
+--- The client needs a runtime whose `network.tls` opens TLS sockets, because
+--- it connects with TLS or starts TLS with `STARTTLS` unless `tls` is false.
+---
 --- @package mail
 --- @version 1.0.0
 --- @lus 2.0
@@ -39,50 +46,17 @@
 --- @repository https://github.com/lus-lang/atmos-mail
 --- @permission network:tcp Connects to the SMTP server that `mail.smtp` names.
 
-local M = {}
-
-local type, tostring, tonumber, pairs, ipairs, error = type, tostring, tonumber, pairs, ipairs, error
+local type, pairs, ipairs, error = type, pairs, ipairs, error
 local getmetatable, setmetatable = getmetatable, setmetatable
-local concat, sort, remove from table
-local transcode, gsub, find, match, sub, byte, rep, format, lower, upper, split, trim from string
-local create, detach, resume, status, close from coroutine
+local concat from table
+local find, match from string
+local create, detach, resume from coroutine
 
-local LINE = 78
-local DATE = "%a, %d %b %Y %H:%M:%S %z"
+local MailError, fail, network_fail from require("mail.errors")
+local build, addresses from require("mail.mime")
+local command, drop, stuff, Slot, work, Cancel, acquire, prepare_raw from require("mail.smtp")
 
--- Errors ----------------------------------------------------------------------
-
-local MailError = {}
-MailError.__index = MailError
-MailError.__tostring = function(err)
-    if err.code == nil then
-        return `mail: $(err.message)`
-    end
-    if err.enhanced then
-        return `mail: $(err.code) $(err.enhanced) $(err.message)`
-    end
-    return `mail: $(err.code) $(err.message)`
-end
-
-local function fail(message, fields)
-    local err = fields or {}
-    err.message = message
-    error(setmetatable(err, MailError), 0)
-end
-
--- Raises the error of a socket call. `err` is the error object that a
--- failed socket operation returned, whose code "timeout" sets the `timeout`
--- field, or an error that a call raised, which may start with the position
--- of its caller.
-local function network_fail(err)
-    if getmetatable(err) == MailError then
-        error(err, 0)
-    end
-    if type(err) == "table" then
-        fail(tostring(err), { timeout = err.code == "timeout" or nil })
-    end
-    fail((gsub(tostring(err), "^[^:\n]+:%d+: ", "")))
-end
+local M = {}
 
 --- Returns true if `value` is an error object that `mail` raised.
 ---
@@ -110,592 +84,6 @@ end
 --- @return boolean
 function M.iserror(value)
     return getmetatable(value) == MailError
-end
-
--- Header text -----------------------------------------------------------------
-
--- Returns `value` when it is a string without a line break or a NUL. A line
--- break in a header value would start a header that the caller never wrote.
-local function clean(value, what)
-    if type(value) ~= "string" then
-        fail(`$(what) must be a string, got $(type(value))`)
-    end
-    if find(value, "[\r\n\0]") then
-        fail(`$(what) contains a line break`)
-    end
-    return value
-end
-
-local escapes = {}
-
--- Returns the UTF-8 bytes of a character, each as `prefix` and two
--- hexadecimal digits.
-local function hex_bytes(char, prefix)
-    local bytes = vector.fromstring(char)
-    local out = {}
-    for i = 0, #bytes - 1 do
-        out[i + 1] = format("%s%02X", prefix, vector.get(bytes, i))
-    end
-    return concat(out)
-end
-
-local function q_escape(char)
-    if char == " " then
-        return "_"
-    end
-    return hex_bytes(char, "=")
-end
-
-local function percent_escape(char)
-    return hex_bytes(char, "%")
-end
-
-local function utf8_size(code)
-    if code < 0x80 then
-        return 1
-    elseif code < 0x800 then
-        return 2
-    elseif code < 0x10000 then
-        return 3
-    end
-    return 4
-end
-
--- Returns `text` as RFC 2047 encoded words joined by spaces. Each word holds
--- whole characters and has at most 75 characters. Text whose bytes are
--- mostly letters and digits takes the Q encoding, which leaves them readable.
--- Other text takes base64.
-local function encoded_words(text)
-    local n = #text
-    local _, unsafe = gsub(text, "[^A-Za-z0-9!*+/ -]", "")
-    local size = #vector.fromstring(text)
-    local q = (size - (n - unsafe)) * 3 <= size
-    local words = {}
-    local start, size = 1, 0
-    for i = 1, n do
-        local code = byte(text, i)
-        local cost = utf8_size(code)
-        if q and not (code < 0x80 and find(sub(text, i, i), "[A-Za-z0-9!*+/ -]")) then
-            cost = cost * 3
-        end
-        if size + cost > (q and 63 or 45) then
-            words[#words + 1] = sub(text, start, i - 1)
-            start, size = i, 0
-        end
-        size = size + cost
-    end
-    words[#words + 1] = sub(text, start)
-    for i, word in ipairs(words) do
-        if q then
-            local escaped = gsub(word, "[^A-Za-z0-9!*+/-]", q_escape)
-            words[i] = `=?UTF-8?Q?$(escaped)?=`
-        else
-            words[i] = `=?UTF-8?B?$(transcode(word, "utf-8", "base64"))?=`
-        end
-    end
-    return concat(words, " ")
-end
-
--- Folds a header line at its spaces so that each line has at most 78
--- characters where a space allows it.
-local function fold(line)
-    local n = #line
-    if n <= LINE then
-        return line
-    end
-    local out = {}
-    local start = 1
-    while n - start + 1 > LINE do
-        local cut
-        local i = start + LINE
-        while i > start + 1 do
-            if byte(line, i) == 32 and byte(line, i - 1) ~= 32 then
-                cut = i
-                break
-            end
-            i = i - 1
-        end
-        if not cut then
-            cut = find(line, " ", start + LINE + 1, true)
-            if not cut then
-                break
-            end
-        end
-        out[#out + 1] = sub(line, start, cut - 1)
-        start = cut
-    end
-    out[#out + 1] = sub(line, start)
-    return concat(out, "\r\n")
-end
-
--- Returns `text` between double quotes, with a backslash before each double
--- quote and each backslash of its own.
-local function quoted(text)
-    local escaped = gsub(text, '[\\"]', "\\%0")
-    return `"$(escaped)"`
-end
-
--- Returns the header line of unstructured text, such as a subject.
-local function unstructured(name, value)
-    if find(value, "[^ -~]") then
-        value = encoded_words(value)
-    end
-    return fold(`$(name): $(value)`)
-end
-
--- Addresses -------------------------------------------------------------------
-
--- Splits a list of addresses at the commas that stand outside quoted names
--- and angle brackets.
-local function split_addresses(text)
-    if not find(text, ",", 1, true) then
-        return { text }
-    end
-    local list = {}
-    local start, in_quotes, angle = 1, false, false
-    local i, n = 1, #text
-    while i <= n do
-        local c = sub(text, i, i)
-        if in_quotes then
-            if c == "\\" then
-                i = i + 1
-            elseif c == '"' then
-                in_quotes = false
-            end
-        elseif c == '"' then
-            in_quotes = true
-        elseif c == "<" then
-            angle = true
-        elseif c == ">" then
-            angle = false
-        elseif c == "," and not angle then
-            list[#list + 1] = sub(text, start, i - 1)
-            start = i + 1
-        end
-        i = i + 1
-    end
-    list[#list + 1] = sub(text, start)
-    return list
-end
-
-local function check_address(address, what)
-    clean(address, what)
-    if not match(address, "^[^%s%c<>@,;:\"]+@[^%s%c<>@,;:\"]+$") then
-        fail(`$(what) holds the invalid address '$(address)'`)
-    end
-    return address
-end
-
-local function add_address(list, entry, what)
-    if type(entry) == "table" then
-        local name = entry.name
-        if name ~= nil then
-            clean(name, `the name in $(what)`)
-        end
-        list[#list + 1] = { name = name, address = check_address(entry.address, what) }
-        return
-    end
-    clean(entry, what)
-    for _, piece in ipairs(split_addresses(entry)) do
-        piece = trim(piece)
-        if piece ~= "" then
-            local name, address = match(piece, "^(.-)%s*<([^<>]*)>$")
-            if not address then
-                name, address = nil, piece
-            elseif match(name, '^".*"$') then
-                name = gsub(sub(name, 2, -2), "\\(.)", "%1")
-            end
-            if name == "" then
-                name = nil
-            end
-            list[#list + 1] = { name = name, address = check_address(trim(address), what) }
-        end
-    end
-end
-
--- Returns the addresses of a field as a list of `{ name, address }` tables.
--- The field is a string, a table with an `address`, or a list of both.
-local function addresses(value, what)
-    local list = {}
-    if value == nil then
-        return list
-    end
-    if type(value) == "table" and value.address == nil then
-        for _, entry in ipairs(value) do
-            add_address(list, entry, what)
-        end
-    else
-        add_address(list, value, what)
-    end
-    return list
-end
-
-local function format_address(entry)
-    local name = entry.name
-    if not name then
-        return entry.address
-    end
-    if find(name, "[^ -~]") then
-        name = encoded_words(name)
-    elseif find(name, "[^A-Za-z0-9!#$%%&'*+/=?^_`{|}~ -]") then
-        name = quoted(name)
-    end
-    return `$(name) <$(entry.address)>`
-end
-
-local function address_header(name, list)
-    local out = {}
-    for i, entry in ipairs(list) do
-        out[i] = format_address(entry)
-    end
-    return fold(`$(name): ` .. concat(out, ", "))
-end
-
--- Bodies ----------------------------------------------------------------------
-
--- Returns `text` with every line end written as CRLF.
-local function normalize(text)
-    if find(text, "\r", 1, true) then
-        text = gsub(gsub(text, "\r\n", "\n"), "\r", "\n")
-    end
-    return (gsub(text, "\n", "\r\n"))
-end
-
-local function qp_escape(char)
-    local escaped = escapes[char]
-    if not escaped then
-        escaped = hex_bytes(char, "=")
-        escapes[char] = escaped
-    end
-    return escaped
-end
-
--- Encodes text whose line ends are CRLF as quoted-printable with lines of at
--- most 76 characters.
-local function quoted_printable(text)
-    local lines = split(text, "\r\n")
-    local out = {}
-    for _, line in ipairs(lines) do
-        line = gsub(line, "[^\t -<>-~]", qp_escape)
-        local last = sub(line, -1)
-        if last == " " then
-            line = sub(line, 1, -2) .. "=20"
-        elseif last == "\t" then
-            line = sub(line, 1, -2) .. "=09"
-        end
-        while #line > 76 do
-            local cut = 75
-            if sub(line, cut, cut) == "=" then
-                cut = cut - 1
-            elseif sub(line, cut - 1, cut - 1) == "=" then
-                cut = cut - 2
-            end
-            out[#out + 1] = sub(line, 1, cut) .. "="
-            line = sub(line, cut + 1)
-        end
-        out[#out + 1] = line
-    end
-    return concat(out, "\r\n")
-end
-
-local SEVENTY_SIX = rep(".", 76)
-
--- Breaks base64 text into lines of 76 characters.
-local function wrap(encoded)
-    local wrapped = gsub(encoded, SEVENTY_SIX, "%0\r\n")
-    if sub(wrapped, -2) == "\r\n" then
-        wrapped = sub(wrapped, 1, -3)
-    end
-    return wrapped
-end
-
-local LONG_LINE = rep("[^\n]", 77)
-
--- Returns the part of a text body. ASCII text with short lines travels as
--- it is. Other text travels as quoted-printable when most of its bytes are
--- ASCII and as base64 otherwise, which is the shorter of the two.
-local function text_part(text, subtype, what)
-    if type(text) ~= "string" then
-        fail(`$(what) must be a string, got $(type(text))`)
-    end
-    text = normalize(text)
-    local chars = #text
-    local bytes = #vector.fromstring(text)
-    local encoding
-    if bytes == chars and not find(text, LONG_LINE) and not find(text, "[^\t\r\n -~]") then
-        encoding = "7bit"
-    elseif (bytes - chars) * 9 > bytes then
-        encoding = "base64"
-        text = wrap(transcode(text, "utf-8", "base64"))
-    else
-        encoding = "quoted-printable"
-        text = quoted_printable(text)
-    end
-    return {
-        headers = {
-            `Content-Type: text/$(subtype); charset=utf-8`,
-            `Content-Transfer-Encoding: $(encoding)`,
-        },
-        body = text,
-    }
-end
-
-local TYPES = {
-    txt = "text/plain", html = "text/html", css = "text/css", csv = "text/csv",
-    ics = "text/calendar", json = "application/json", xml = "application/xml",
-    pdf = "application/pdf", zip = "application/zip", gz = "application/gzip",
-    png = "image/png", jpg = "image/jpeg", jpeg = "image/jpeg", gif = "image/gif",
-    webp = "image/webp", svg = "image/svg+xml", mp3 = "audio/mpeg", mp4 = "video/mp4",
-}
-
--- Returns a parameter of a header as `; name="value"`. A value outside
--- printable ASCII, or a long one, takes the extended form of RFC 2231, in
--- numbered sections when one line cannot hold it.
-local function parameter(name, value)
-    if not find(value, "[^ -~]") and #value <= 60 then
-        return `; $(name)=$(quoted(value))`
-    end
-    local encoded = gsub(value, "[^A-Za-z0-9!#$&+.^_`|~-]", percent_escape)
-    if #encoded <= 60 then
-        return `; $(name)*=UTF-8''$(encoded)`
-    end
-    local out = {}
-    local section = 0
-    while #encoded > 0 do
-        local cut = 54
-        if sub(encoded, cut, cut) == "%" then
-            cut = cut - 1
-        elseif sub(encoded, cut - 1, cut - 1) == "%" then
-            cut = cut - 2
-        end
-        local charset = section == 0 and "UTF-8''" or ""
-        out[#out + 1] = `; $(name)*$(section)*=$(charset)` .. sub(encoded, 1, cut)
-        encoded = sub(encoded, cut + 1)
-        section = section + 1
-    end
-    return concat(out)
-end
-
-local function attachment_part(attachment, index)
-    local what = `attachment $(index)`
-    if type(attachment) ~= "table" then
-        fail(`$(what) must be a table, got $(type(attachment))`)
-    end
-    local data = attachment.data
-    local encoded
-    if type(data) == "vector" then
-        encoded = transcode(data, "binary", "base64")
-    elseif type(data) == "string" then
-        encoded = transcode(data, "utf-8", "base64")
-    else
-        fail(`the data of $(what) must be a vector or a string, got $(type(data))`)
-    end
-    local filename = attachment.filename
-    if filename ~= nil then
-        clean(filename, `the filename of $(what)`)
-    end
-    local content_type = attachment.content_type
-    if content_type == nil then
-        local extension = filename and match(filename, "%.([A-Za-z0-9]+)$")
-        content_type = extension and TYPES[lower(extension)] or "application/octet-stream"
-    elseif not find(clean(content_type, `the content type of $(what)`), "^[^%s/;]+/[^%s/;]+") then
-        fail(`$(what) has the invalid content type '$(content_type)'`)
-    end
-    local cid = attachment.cid
-    local disposition = cid and "inline" or "attachment"
-    local headers = {}
-    if filename then
-        headers[1] = fold(`Content-Type: $(content_type)` .. parameter("name", filename))
-        headers[2] = "Content-Transfer-Encoding: base64"
-        headers[3] = fold(`Content-Disposition: $(disposition)` .. parameter("filename", filename))
-    else
-        headers[1] = fold(`Content-Type: $(content_type)`)
-        headers[2] = "Content-Transfer-Encoding: base64"
-        headers[3] = `Content-Disposition: $(disposition)`
-    end
-    if cid ~= nil then
-        clean(cid, `the cid of $(what)`)
-        cid = match(cid, "^<(.*)>$") or cid
-        if cid == "" or find(cid, "[%s<>]") then
-            fail(`$(what) has the invalid cid '$(cid)'`)
-        end
-        headers[4] = fold(`Content-ID: <$(cid)>`)
-    end
-    return { headers = headers, body = wrap(encoded) }
-end
-
--- Joins parts into one multipart part with a random boundary.
-local function multipart(subtype, parts, extra)
-    local boundary = "=_" .. transcode(crypto.random(15), "binary", "hex")
-    local out = {}
-    for i, part in ipairs(parts) do
-        local head = concat(part.headers, "\r\n")
-        out[i] = `--$(boundary)\r\n$(head)\r\n\r\n$(part.body)\r\n`
-    end
-    out[#out + 1] = `--$(boundary)--`
-    return {
-        headers = { fold(`Content-Type: multipart/$(subtype); boundary="$(boundary)"$(extra or "")`) },
-        body = concat(out),
-    }
-end
-
--- Messages --------------------------------------------------------------------
-
-local RESERVED = {
-    ["from"] = true, ["to"] = true, ["cc"] = true, ["bcc"] = true, ["reply-to"] = true,
-    ["subject"] = true, ["date"] = true, ["message-id"] = true, ["mime-version"] = true,
-    ["content-type"] = true, ["content-transfer-encoding"] = true,
-}
-
-local FIELDS = {
-    sender = true, to = true, cc = true, bcc = true, reply_to = true, subject = true,
-    date = true, message_id = true, headers = true, text = true, html = true,
-    attachments = true,
-}
-
-local function add_custom(lines, name, value)
-    if type(value) == "table" then
-        for _, item in ipairs(value) do
-            add_custom(lines, name, item)
-        end
-        return
-    end
-    lines[#lines + 1] = unstructured(name, clean(value, `the header '$(name)'`))
-end
-
--- Builds a message. Returns its text, its identifier, the address of its
--- sender, and the addresses of every recipient without duplicates.
-local function build(fields)
-    if type(fields) ~= "table" then
-        fail(`the message must be a table, got $(type(fields))`)
-    end
-    for name in pairs(fields) do
-        if not FIELDS[name] then
-            if name == "from" then
-                fail("unknown message field 'from', the author of a message is its 'sender' field")
-            end
-            fail(`unknown message field '$(tostring(name))'`)
-        end
-    end
-    local author = addresses(fields.sender, "sender")
-    if #author ~= 1 then
-        fail("sender must hold one address")
-    end
-    local to = addresses(fields.to, "to")
-    local cc = addresses(fields.cc, "cc")
-    local bcc = addresses(fields.bcc, "bcc")
-    local reply_to = addresses(fields.reply_to, "reply_to")
-
-    local date = fields.date
-    if date == nil then
-        date = time.now()
-    elseif type(date) ~= "userdata" then
-        fail(`date must be an instant or a zoned value of the time module, got $(type(date))`)
-    end
-    local dated, stamp = catch date:format(DATE)
-    if not dated then
-        fail("date must be an instant or a zoned value of the time module")
-    end
-
-    local message_id = fields.message_id
-    if message_id == nil then
-        message_id = `<$(crypto.uuid())@$(match(author[1].address, "@(.+)$"))>`
-    else
-        clean(message_id, "message_id")
-        if not match(message_id, "^<.*>$") then
-            message_id = `<$(message_id)>`
-        end
-        if find(message_id, "%s") or not match(message_id, "^<[^<>]+>$") then
-            fail(`invalid message_id '$(message_id)'`)
-        end
-    end
-
-    local lines = { `Date: $(stamp)`, address_header("From", author) }
-    if #reply_to > 0 then
-        lines[#lines + 1] = address_header("Reply-To", reply_to)
-    end
-    if #to > 0 then
-        lines[#lines + 1] = address_header("To", to)
-    end
-    if #cc > 0 then
-        lines[#lines + 1] = address_header("Cc", cc)
-    end
-    if fields.subject ~= nil then
-        lines[#lines + 1] = unstructured("Subject", clean(fields.subject, "subject"))
-    end
-    lines[#lines + 1] = fold(`Message-ID: $(message_id)`)
-    lines[#lines + 1] = "MIME-Version: 1.0"
-
-    local custom = fields.headers
-    if custom ~= nil then
-        if type(custom) ~= "table" then
-            fail(`headers must be a table, got $(type(custom))`)
-        end
-        local names = {}
-        for name in pairs(custom) do
-            if type(name) ~= "string" or not match(name, "^[!-9;-~]+$") then
-                fail(`invalid header name '$(tostring(name))'`)
-            end
-            if RESERVED[lower(name)] then
-                fail(`the header '$(name)' is written from the fields of the message`)
-            end
-            names[#names + 1] = name
-        end
-        sort(names)
-        for _, name in ipairs(names) do
-            add_custom(lines, name, custom[name])
-        end
-    end
-
-    local inline, attached = {}, {}
-    local attachments = fields.attachments
-    if attachments ~= nil then
-        if type(attachments) ~= "table" then
-            fail(`attachments must be a list, got $(type(attachments))`)
-        end
-        for i, attachment in ipairs(attachments) do
-            local part = attachment_part(attachment, i)
-            if attachment.cid ~= nil and fields.html ~= nil then
-                inline[#inline + 1] = part
-            else
-                attached[#attached + 1] = part
-            end
-        end
-    end
-
-    local body
-    if fields.html ~= nil then
-        body = text_part(fields.html, "html", "html")
-        if #inline > 0 then
-            table.insert(inline, 1, body)
-            body = multipart("related", inline, '; type="text/html"')
-        end
-        if fields.text ~= nil then
-            body = multipart("alternative", { text_part(fields.text, "plain", "text"), body })
-        end
-    else
-        body = text_part(fields.text or "", "plain", "text")
-    end
-    if #attached > 0 then
-        table.insert(attached, 1, body)
-        body = multipart("mixed", attached)
-    end
-    for _, line in ipairs(body.headers) do
-        lines[#lines + 1] = line
-    end
-
-    local recipients, seen = {}, {}
-    for _, list in ipairs({ to, cc, bcc }) do
-        for _, entry in ipairs(list) do
-            if not seen[entry.address] then
-                seen[entry.address] = true
-                recipients[#recipients + 1] = entry.address
-            end
-        end
-    end
-    local head = concat(lines, "\r\n")
-    local raw = `$(head)\r\n\r\n$(body.body)\r\n`
-    return raw, message_id, author[1].address, recipients
 end
 
 --- Builds an email message and returns it as a string in the format of RFC
@@ -756,362 +144,6 @@ function M.message(fields)
     return (build(fields))
 end
 
--- SMTP ------------------------------------------------------------------------
-
--- Reads one reply, which may span several lines. Returns its code, its text
--- without the codes, and its enhanced status code.
-local function read_reply(conn)
-    local lines = {}
-    local enhanced
-    while true do
-        local line, err = conn.sock:receive("*l", 8192)
-        if not line then
-            network_fail(err)
-        elseif #line == 0 then
-            fail("the server closed the connection")
-        end
-        local text = vector.tostring(line, 0, #line, "lossy")
-        local code, mark, rest = match(text, "^(%d%d%d)([ -]?)(.*)$")
-        if not code then
-            fail(`invalid reply '$(text)'`)
-        end
-        local status_code, after = match(rest, "^([245]%.%d+%.%d+) ?(.*)$")
-        if status_code then
-            enhanced = enhanced or status_code
-            rest = after
-        end
-        lines[#lines + 1] = rest
-        if mark ~= "-" then
-            return tonumber(code), concat(lines, "\n"), enhanced
-        end
-    end
-end
-
-local function write(conn, data)
-    local sent, err = conn.sock:send(data)
-    if not sent then
-        network_fail(err)
-    end
-end
-
--- Sends a command and reads its reply, whose first digit must be `class`.
-local function command(conn, line, name, class)
-    write(conn, line .. "\r\n")
-    local code, text, enhanced = read_reply(conn)
-    if code // 100 ~= class then
-        fail(text, { code = code, enhanced = enhanced, command = name })
-    end
-    return code, text
-end
-
--- Greets the server and records the extensions that it announces. A server
--- that refuses EHLO gets HELO and announces none.
-local function hello(client, conn)
-    write(conn, `EHLO $(client.name)\r\n`)
-    local code, text = read_reply(conn)
-    local extensions = {}
-    conn.extensions = extensions
-    if code // 100 ~= 2 then
-        command(conn, `HELO $(client.name)`, "HELO", 2)
-        return
-    end
-    local lines = split(text, "\n")
-    for i = 2, #lines do
-        local keyword, parameters = match(lines[i], "^(%S+)%s*(.*)$")
-        if keyword then
-            extensions[upper(keyword)] = parameters
-        end
-    end
-end
-
-local NUL, SOH = "\0", "\1"
-
-local function base64(text)
-    return transcode(text, "utf-8", "base64")
-end
-
-local function authenticate(client, conn)
-    local offered = ` $(upper(conn.extensions.AUTH or "")) `
-    local method = client.auth
-    if not method then
-        if client.token then
-            method = "xoauth2"
-        elseif find(offered, " PLAIN ", 1, true) then
-            method = "plain"
-        elseif find(offered, " LOGIN ", 1, true) then
-            method = "login"
-        else
-            fail("the server offers neither AUTH PLAIN nor AUTH LOGIN")
-        end
-    end
-    if method == "plain" then
-        command(conn, "AUTH PLAIN " .. base64(`$(NUL)$(client.user)$(NUL)$(client.password)`), "AUTH", 2)
-    elseif method == "login" then
-        command(conn, "AUTH LOGIN", "AUTH", 3)
-        command(conn, base64(client.user), "AUTH", 3)
-        command(conn, base64(client.password), "AUTH", 2)
-    else
-        local secret = base64(`user=$(client.user)$(SOH)auth=Bearer $(client.token)$(SOH)$(SOH)`)
-        write(conn, `AUTH XOAUTH2 $(secret)\r\n`)
-        local code, text, enhanced = read_reply(conn)
-        if code // 100 == 3 then
-            -- The server sent the reason as a challenge. An empty line ends
-            -- the exchange, and the reply that follows is the failure.
-            write(conn, "\r\n")
-            code, text, enhanced = read_reply(conn)
-        end
-        if code // 100 ~= 2 then
-            fail(text, { code = code, enhanced = enhanced, command = "AUTH" })
-        end
-    end
-end
-
-local function drop(conn)
-    catch conn.sock:close()
-end
-
--- Opens a connection and brings it to the state where it accepts a message.
-local function open(client)
-    -- The timeout bounds the connection and the TLS handshake, then stays
-    -- on the socket as the timeout of every wait.
-    local sock, failure
-    if client.tls == "implicit" then
-        sock, failure = network.tls.connect(client.host, client.port, {
-            servername = client.servername, ca = client.ca, verify = client.verify, timeout = client.timeout,
-        })
-    else
-        sock, failure = network.tcp.connect(client.host, client.port, { timeout = client.timeout })
-    end
-    if not sock then
-        network_fail(failure)
-    end
-    local conn = { sock = sock }
-    local ready, err = catch (function()
-        local code, text, enhanced = read_reply(conn)
-        if code // 100 ~= 2 then
-            fail(text, { code = code, enhanced = enhanced })
-        end
-        hello(client, conn)
-        if client.tls == "starttls" then
-            if not conn.extensions.STARTTLS then
-                fail("the server does not offer STARTTLS")
-            end
-            command(conn, "STARTTLS", "STARTTLS", 2)
-            -- A failed handshake closes the socket.
-            local secured, reason = sock:starttls({
-                servername = client.servername, ca = client.ca, verify = client.verify,
-            })
-            if not secured then
-                network_fail(reason)
-            end
-            hello(client, conn)
-        end
-        if client.user then
-            authenticate(client, conn)
-        end
-    end)()
-    if not ready then
-        drop(conn)
-        error(err, 0)
-    end
-    return conn
-end
-
--- Runs one mail transaction on a connection that is ready for it.
-local function transaction(conn, job)
-    local extensions = conn.extensions
-    local data = job.data
-    local parameters = ""
-    if extensions.SIZE then
-        local limit = tonumber(match(extensions.SIZE, "^%d+"))
-        if limit and limit > 0 and #data > limit then
-            fail(`the message of $(#data) bytes exceeds the limit of $(limit) bytes of the server`, {
-                code = 552, enhanced = "5.3.4", command = "MAIL FROM",
-            })
-        end
-        parameters = ` SIZE=$(#data)`
-    end
-    if job.eight_bit and extensions["8BITMIME"] then
-        parameters = parameters .. " BODY=8BITMIME"
-    end
-    if job.utf8 then
-        if not extensions.SMTPUTF8 then
-            fail("an address is outside ASCII and the server does not offer SMTPUTF8")
-        end
-        parameters = parameters .. " SMTPUTF8"
-    end
-    command(conn, `MAIL FROM:<$(job.sender)>$(parameters)`, "MAIL FROM", 2)
-    local accepted, rejected = {}, {}
-    for _, address in ipairs(job.recipients) do
-        write(conn, `RCPT TO:<$(address)>\r\n`)
-        local code, text, enhanced = read_reply(conn)
-        if code // 100 == 2 then
-            accepted[#accepted + 1] = address
-        else
-            rejected[#rejected + 1] = setmetatable({
-                address = address, code = code, enhanced = enhanced, message = text, command = "RCPT TO",
-            }, MailError)
-        end
-    end
-    if #accepted == 0 then
-        local first = rejected[1]
-        fail(first.message, { code = first.code, enhanced = first.enhanced, command = "RCPT TO", rejected = rejected })
-    end
-    command(conn, "DATA", "DATA", 3)
-    write(conn, data)
-    local _, response = command(conn, ".", "DATA", 2)
-    return { accepted = accepted, rejected = rejected, response = response }
-end
-
--- Returns the bytes that follow the DATA command: the message with a dot
--- added before every line that starts with one, and a CRLF at its end.
-local function stuff(v)
-    local n = #v
-    local dots = {}
-    if n > 0 and vector.get(v, 0) == 46 then
-        dots[1] = 0
-    end
-    local at = vector.find(v, "\r\n.")
-    while at do
-        dots[#dots + 1] = at + 2
-        at = vector.find(v, "\r\n.", at + 2)
-    end
-    local ended = n >= 2 and vector.get(v, n - 2) == 13 and vector.get(v, n - 1) == 10
-    if #dots == 0 and ended then
-        return v
-    end
-    local out = vector.create(n + #dots + (ended and 0 or 2))
-    local src, dst = 0, 0
-    for _, dot in ipairs(dots) do
-        local length = dot - src
-        if length > 0 then
-            vector.copy(out, dst, v, src, length)
-        end
-        dst = dst + length
-        vector.set(out, dst, 46)
-        dst = dst + 1
-        src = dot
-    end
-    if n > src then
-        vector.copy(out, dst, v, src, n - src)
-    end
-    if not ended then
-        vector.set(out, #out - 2, 13)
-        vector.set(out, #out - 1, 10)
-    end
-    return out
-end
-
--- Pool ------------------------------------------------------------------------
-
--- A slot is the place of one connection among the `max_connections` of a
--- client. Closing a slot gives its connection back to the client when the
--- connection is fit for another message, and closes the connection otherwise.
-local Slot = {}
-Slot.__close = function(slot)
-    if slot.released then
-        return
-    end
-    slot.released = true
-    local client, conn from slot
-    local jobs = client.jobs
-    for i = 1, #jobs do
-        if jobs[i] == slot.job then
-            remove(jobs, i)
-            break
-        end
-    end
-    if conn and slot.reusable and not client.closed then
-        client.idle[#client.idle + 1] = conn
-        return
-    end
-    if conn then
-        drop(conn)
-    end
-    client.count = client.count - 1
-end
-
-local function deliver(slot, job)
-    local client = slot.client
-    local conn = slot.conn
-    if conn then
-        -- RSET shows whether the server kept an idle connection open.
-        local alive = catch command(conn, "RSET", "RSET", 2)
-        if not alive then
-            drop(conn)
-            conn = nil
-            slot.conn = nil
-        end
-    end
-    if not conn then
-        conn = open(client)
-        slot.conn = conn
-    end
-    local ok, result = catch transaction(conn, job)
-    if ok then
-        slot.reusable = true
-        return result
-    end
-    -- A refused transaction leaves the connection open. RSET clears what the
-    -- server recorded of it.
-    if getmetatable(result) == MailError and result.code and result.code ~= 421 then
-        slot.reusable = catch command(conn, "RSET", "RSET", 2)
-    end
-    error(result, 0)
-end
-
--- The body of the detached coroutine that sends one message. It returns
--- whether the message went out, then the result or the error.
-local function work(slot, job)
-    local held <close> = slot
-    return catch deliver(slot, job)
-end
-
--- Closes the coroutine of a `send` whose caller was cancelled.
-local Cancel = {}
-Cancel.__close = function(guard)
-    local slot = guard.slot
-    if status(slot.job) ~= "dead" then
-        close(slot.job)
-    end
-    Slot.__close(slot)
-end
-
--- Returns an idle connection, or false after reserving the place of a new
--- one. With every connection busy it waits for a message to finish.
-local function acquire(client)
-    while true do
-        if client.closed then
-            fail("the client is closed")
-        end
-        local idle = client.idle
-        if #idle > 0 then
-            return remove(idle)
-        end
-        if client.count < client.max then
-            client.count = client.count + 1
-            return false
-        end
-        resume(client.jobs[1])
-    end
-end
-
--- Returns the bytes of a raw message with every line end written as CRLF,
--- whether a byte is outside ASCII, and the identifier in its header.
-local function prepare_raw(raw)
-    local text, bytes
-    if type(raw) == "string" then
-        text = normalize(raw)
-        bytes = vector.fromstring(text)
-    else
-        text = normalize(transcode(raw, "latin1", "utf-8"))
-        bytes = transcode(text, "utf-8", "latin1")
-    end
-    local head = "\n" .. sub(text, 1, (find(text, "\r\n\r\n", 1, true) or #text))
-    local message_id = match(head, "\n[Mm][Ee][Ss][Ss][Aa][Gg][Ee]%-[Ii][Dd]:%s*(<[^<>\r\n]*>)")
-    return bytes, find(text, "[^\0-\127]") ~= nil, message_id
-end
-
 local Client = {}
 Client.__index = Client
 
@@ -1168,6 +200,7 @@ Client.__index = Client
 function Client:send(message, envelope)
     local job = {}
     local message_id
+
     if type(message) == "table" then
         local raw
         raw, message_id, job.sender, job.recipients = build(message)
@@ -1178,44 +211,59 @@ function Client:send(message, envelope)
     else
         fail(`the message must be a table, a string, or a vector, got $(type(message))`)
     end
+
     if envelope ~= nil then
         if type(envelope) ~= "table" then
             fail(`the envelope must be a table, got $(type(envelope))`)
         end
+
         if envelope.sender ~= nil then
             local sender = addresses(envelope.sender, "the sender of the envelope")
+
             if #sender ~= 1 then
                 fail("the sender of the envelope must hold one address")
             end
+
             job.sender = sender[1].address
         end
+
         if envelope.to ~= nil then
             local list = {}
+
             for i, entry in ipairs(addresses(envelope.to, "the recipients of the envelope")) do
                 list[i] = entry.address
             end
+
             job.recipients = list
         end
     end
+
     if not job.sender then
         fail("the envelope has no sender")
     end
+
     if not job.recipients or #job.recipients == 0 then
         fail("the message has no recipient")
     end
+
     job.utf8 = find(job.sender .. concat(job.recipients), "[^\0-\127]") ~= nil
     job.data = stuff(job.data)
 
-    local slot = setmetatable({ client = self, conn = acquire(self) or nil, reusable = false }, Slot)
+    local slot = setmetatable(
+        { client = self, conn = acquire(self) or nil, reusable = false },
+        Slot
+    )
     slot.job = detach(create(work), slot, job)
     self.jobs[#self.jobs + 1] = slot.job
     local guard <close> = setmetatable({ slot = slot }, Cancel)
     local ended, ok, result = resume(slot.job)
+
     if not ended then
         network_fail(ok)
     elseif not ok then
         error(result, 0)
     end
+
     result.message_id = message_id
     return result
 end
@@ -1229,10 +277,12 @@ function Client:close()
     if self.closed then
         return
     end
+
     self.closed = true
     local idle = self.idle
     self.idle = {}
     self.count = self.count - #idle
+
     for _, conn in ipairs(idle) do
         catch command(conn, "QUIT", "QUIT", 2)
         drop(conn)
@@ -1242,9 +292,19 @@ end
 Client.__close = Client.close
 
 local OPTIONS = {
-    host = true, port = true, tls = true, user = true, password = true, token = true,
-    auth = true, name = true, timeout = true, max_connections = true,
-    servername = true, ca = true, verify = true,
+    host = true,
+    port = true,
+    tls = true,
+    user = true,
+    password = true,
+    token = true,
+    auth = true,
+    name = true,
+    timeout = true,
+    max_connections = true,
+    servername = true,
+    ca = true,
+    verify = true,
 }
 
 local PORTS = { starttls = 587, implicit = 465, [false] = 25 }
@@ -1288,45 +348,62 @@ function M.smtp(options)
     if type(options) ~= "table" then
         fail(`the options must be a table, got $(type(options))`)
     end
+
     for name in pairs(options) do
         if not OPTIONS[name] then
-            fail(`unknown option '$(tostring(name))'`)
+            fail(`unknown option '$name'`)
         end
     end
+
     local host = options.host
+
     if type(host) ~= "string" or host == "" then
         fail("host must be a string")
     end
+
     local tls = options.tls
+
     if tls == nil then
         tls = options.port == 465 and "implicit" or "starttls"
     elseif PORTS[tls] == nil then
         fail('tls must be "starttls", "implicit", or false')
     end
+
     local port = options.port or PORTS[tls]
+
     if math.type(port) ~= "integer" or port < 1 or port > 65535 then
         fail("port must be an integer from 1 through 65535")
     end
+
     local name = options.name or "localhost"
+
     if type(name) ~= "string" or not match(name, "^[A-Za-z0-9.:_%[%]-]+$") then
         fail("name must be a host name or an address literal")
     end
+
     local timeout = options.timeout or 30
+
     if type(timeout) ~= "number" or timeout <= 0 then
         fail("timeout must be a positive number")
     end
+
     local max = options.max_connections or 4
+
     if math.type(max) ~= "integer" or max < 1 then
         fail("max_connections must be a positive integer")
     end
+
     local user, password, token, auth from options
+
     if auth ~= nil and auth ~= "plain" and auth ~= "login" and auth ~= "xoauth2" then
         fail('auth must be "plain", "login", or "xoauth2"')
     end
+
     if user ~= nil or password ~= nil or token ~= nil or auth ~= nil then
         if type(user) ~= "string" then
             fail("user must be a string")
         end
+
         if auth == "xoauth2" or (auth == nil and token ~= nil) then
             if type(token) ~= "string" then
                 fail("token must be a string")
@@ -1334,14 +411,28 @@ function M.smtp(options)
         elseif type(password) ~= "string" then
             fail("password must be a string")
         elseif token ~= nil then
-            fail(`token has no use with auth = "$(auth)"`)
+            fail(`token has no use with auth = "$auth"`)
         end
     end
+
     return setmetatable({
-        host = host, port = port, tls = tls, name = name, timeout = timeout, max = max,
-        user = user, password = password, token = token, auth = auth,
-        servername = options.servername or host, ca = options.ca, verify = options.verify,
-        idle = {}, jobs = {}, count = 0, closed = false,
+        host = host,
+        port = port,
+        tls = tls,
+        name = name,
+        timeout = timeout,
+        max = max,
+        user = user,
+        password = password,
+        token = token,
+        auth = auth,
+        servername = options.servername or host,
+        ca = options.ca,
+        verify = options.verify,
+        idle = {},
+        jobs = {},
+        count = 0,
+        closed = false,
     }, Client)
 end
 

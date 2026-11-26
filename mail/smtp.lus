@@ -1,0 +1,473 @@
+-- Sends SMTP commands over a connection and keeps the pool of connections of
+-- a client.
+
+local type, tonumber, ipairs, error = type, tonumber, ipairs, error
+local getmetatable, setmetatable = getmetatable, setmetatable
+local concat, remove from table
+local transcode, find, match, sub, upper, split from string
+local resume, status, close from coroutine
+
+local MailError, fail, network_fail from require("mail.errors")
+local normalize from require("mail.mime")
+
+-- SMTP ------------------------------------------------------------------------
+
+-- Reads one reply, which may span several lines. Returns its code, its text
+-- without the codes, and its enhanced status code.
+local function read_reply(conn)
+    local lines = {}
+    local enhanced
+
+    while true do
+        local line, err = conn.sock:receive("*l", 8192)
+
+        if not line then
+            network_fail(err)
+        elseif #line == 0 then
+            fail("the server closed the connection")
+        end
+
+        local text = vector.tostring(line, 0, #line, "lossy")
+        local code, mark, rest = match(text, "^(%d%d%d)([ -]?)(.*)$")
+
+        if not code then
+            fail(`invalid reply '$text'`)
+        end
+
+        local status_code, after = match(rest, "^([245]%.%d+%.%d+) ?(.*)$")
+
+        if status_code then
+            enhanced = enhanced or status_code
+            rest = after
+        end
+
+        lines[#lines + 1] = rest
+
+        if mark ~= "-" then
+            return tonumber(code), concat(lines, "\n"), enhanced
+        end
+    end
+end
+
+local function write(conn, data)
+    local sent, err = conn.sock:send(data)
+
+    if not sent then
+        network_fail(err)
+    end
+end
+
+-- Sends a command and reads its reply, whose first digit must be `class`.
+local function command(conn, line, name, class)
+    write(conn, `$line\r\n`)
+    local code, text, enhanced = read_reply(conn)
+
+    if code // 100 ~= class then
+        fail(text, { code = code, enhanced = enhanced, command = name })
+    end
+
+    return code, text
+end
+
+-- Greets the server and records the extensions that it announces. A server
+-- that refuses EHLO gets HELO and announces none.
+local function hello(client, conn)
+    write(conn, `EHLO $(client.name)\r\n`)
+    local code, text = read_reply(conn)
+    local extensions = {}
+    conn.extensions = extensions
+
+    if code // 100 ~= 2 then
+        command(conn, `HELO $(client.name)`, "HELO", 2)
+        return
+    end
+
+    local lines = split(text, "\n")
+
+    for i = 2, #lines do
+        local keyword, parameters = match(lines[i], "^(%S+)%s*(.*)$")
+
+        if keyword then
+            extensions[upper(keyword)] = parameters
+        end
+    end
+end
+
+local NUL, SOH = "\0", "\1"
+
+local function base64(text)
+    return transcode(text, "utf-8", "base64")
+end
+
+local function authenticate(client, conn)
+    local offered = ` $(upper(conn.extensions.AUTH or "")) `
+
+    local method = client.auth or do
+        if client.token then
+            provide "xoauth2"
+        end
+
+        if find(offered, " PLAIN ", 1, true) then
+            provide "plain"
+        end
+
+        if find(offered, " LOGIN ", 1, true) then
+            provide "login"
+        end
+
+        fail("the server offers neither AUTH PLAIN nor AUTH LOGIN")
+    end
+
+    if method == "plain" then
+        command(conn, `AUTH PLAIN $(base64(`$NUL$(client.user)$NUL$(client.password)`))`, "AUTH", 2)
+    elseif method == "login" then
+        command(conn, "AUTH LOGIN", "AUTH", 3)
+        command(conn, base64(client.user), "AUTH", 3)
+        command(conn, base64(client.password), "AUTH", 2)
+    else
+        local secret = base64(`user=$(client.user)$(SOH)auth=Bearer $(client.token)$SOH$SOH`)
+        write(conn, `AUTH XOAUTH2 $secret\r\n`)
+        local code, text, enhanced = read_reply(conn)
+
+        if code // 100 == 3 then
+            -- The server sent the reason as a challenge. An empty line ends
+            -- the exchange, and the reply that follows is the failure.
+            write(conn, "\r\n")
+            code, text, enhanced = read_reply(conn)
+        end
+
+        if code // 100 ~= 2 then
+            fail(text, { code = code, enhanced = enhanced, command = "AUTH" })
+        end
+    end
+end
+
+local function drop(conn)
+    catch conn.sock:close()
+end
+
+-- Opens a connection and brings it to the state where it accepts a message.
+local function open(client)
+    -- The timeout bounds the connection and the TLS handshake, then stays
+    -- on the socket as the timeout of every wait.
+    local sock, failure
+
+    if client.tls == "implicit" then
+        sock, failure = network.tls.connect(client.host, client.port, {
+            servername = client.servername,
+            ca = client.ca,
+            verify = client.verify,
+            timeout = client.timeout,
+        })
+    else
+        sock, failure = network.tcp.connect(client.host, client.port, { timeout = client.timeout })
+    end
+
+    if not sock then
+        network_fail(failure)
+    end
+
+    local conn = { sock = sock }
+
+    local ready, err = catch do
+        local code, text, enhanced = read_reply(conn)
+
+        if code // 100 ~= 2 then
+            fail(text, { code = code, enhanced = enhanced })
+        end
+
+        hello(client, conn)
+
+        if client.tls == "starttls" then
+            if not conn.extensions.STARTTLS then
+                fail("the server does not offer STARTTLS")
+            end
+
+            command(conn, "STARTTLS", "STARTTLS", 2)
+            -- A failed handshake closes the socket.
+            local secured, reason = sock:starttls({
+                servername = client.servername,
+                ca = client.ca,
+                verify = client.verify,
+            })
+
+            if not secured then
+                network_fail(reason)
+            end
+
+            hello(client, conn)
+        end
+
+        if client.user then
+            authenticate(client, conn)
+        end
+    end
+
+    if not ready then
+        drop(conn)
+        error(err, 0)
+    end
+
+    return conn
+end
+
+-- Runs one mail transaction on a connection that is ready for it.
+local function transaction(conn, job)
+    local extensions = conn.extensions
+    local data = job.data
+    local parameters = ""
+
+    if extensions.SIZE then
+        local limit = tonumber(match(extensions.SIZE, "^%d+"))
+
+        if limit and limit > 0 and #data > limit then
+            fail(`the message of $(#data) bytes exceeds the limit of $limit bytes of the server`, {
+                code = 552,
+                enhanced = "5.3.4",
+                command = "MAIL FROM",
+            })
+        end
+
+        parameters = ` SIZE=$(#data)`
+    end
+
+    if job.eight_bit and extensions["8BITMIME"] then
+        parameters = `$parameters BODY=8BITMIME`
+    end
+
+    if job.utf8 then
+        if not extensions.SMTPUTF8 then
+            fail("an address is outside ASCII and the server does not offer SMTPUTF8")
+        end
+
+        parameters = `$parameters SMTPUTF8`
+    end
+
+    command(conn, `MAIL FROM:<$(job.sender)>$parameters`, "MAIL FROM", 2)
+    local accepted, rejected = {}, {}
+
+    for _, address in ipairs(job.recipients) do
+        write(conn, `RCPT TO:<$address>\r\n`)
+        local code, text, enhanced = read_reply(conn)
+
+        if code // 100 == 2 then
+            accepted[#accepted + 1] = address
+        else
+            rejected[#rejected + 1] = setmetatable({
+                address = address,
+                code = code,
+                enhanced = enhanced,
+                message = text,
+                command = "RCPT TO",
+            }, MailError)
+        end
+    end
+
+    if #accepted == 0 then
+        local first = rejected[1]
+        fail(first.message, {
+            code = first.code,
+            enhanced = first.enhanced,
+            command = "RCPT TO",
+            rejected = rejected,
+        })
+    end
+
+    command(conn, "DATA", "DATA", 3)
+    write(conn, data)
+    local _, response = command(conn, ".", "DATA", 2)
+    return { accepted = accepted, rejected = rejected, response = response }
+end
+
+-- Returns the bytes that follow the DATA command: the message with a dot
+-- added before every line that starts with one, and a CRLF at its end.
+local function stuff(v)
+    local n = #v
+    local dots = {}
+
+    if n > 0 and vector.get(v, 0) == 46 then
+        dots[1] = 0
+    end
+
+    local at = vector.find(v, "\r\n.")
+
+    while at do
+        dots[#dots + 1] = at + 2
+        at = vector.find(v, "\r\n.", at + 2)
+    end
+
+    local ended = n >= 2 and vector.get(v, n - 2) == 13 and vector.get(v, n - 1) == 10
+
+    if #dots == 0 and ended then
+        return v
+    end
+
+    local out = vector.create(n + #dots + (ended and 0 or 2))
+    local src, dst = 0, 0
+
+    for _, dot in ipairs(dots) do
+        local length = dot - src
+
+        if length > 0 then
+            vector.copy(out, dst, v, src, length)
+        end
+
+        dst = dst + length
+        vector.set(out, dst, 46)
+        dst = dst + 1
+        src = dot
+    end
+
+    if n > src then
+        vector.copy(out, dst, v, src, n - src)
+    end
+
+    if not ended then
+        vector.set(out, #out - 2, 13)
+        vector.set(out, #out - 1, 10)
+    end
+
+    return out
+end
+
+-- Pool ------------------------------------------------------------------------
+
+-- A slot is the place of one connection among the `max_connections` of a
+-- client. Closing a slot gives its connection back to the client when the
+-- connection is fit for another message, and closes the connection otherwise.
+local Slot = {}
+
+Slot.__close = function(slot)
+    if slot.released then
+        return
+    end
+
+    slot.released = true
+    local client, conn from slot
+    local jobs = client.jobs
+
+    for i = 1, #jobs do
+        if jobs[i] == slot.job then
+            remove(jobs, i)
+            break
+        end
+    end
+
+    if conn and slot.reusable and not client.closed then
+        client.idle[#client.idle + 1] = conn
+        return
+    end
+
+    if conn then
+        drop(conn)
+    end
+
+    client.count = client.count - 1
+end
+
+local function deliver(slot, job)
+    local client, conn from slot
+
+    if conn then
+        -- RSET shows whether the server kept an idle connection open.
+        local alive = catch command(conn, "RSET", "RSET", 2)
+
+        if not alive then
+            drop(conn)
+            conn = nil
+            slot.conn = nil
+        end
+    end
+
+    if not conn then
+        conn = open(client)
+        slot.conn = conn
+    end
+
+    local ok, result = catch transaction(conn, job)
+
+    if ok then
+        slot.reusable = true
+        return result
+    end
+
+    -- A refused transaction leaves the connection open. RSET clears what the
+    -- server recorded of it.
+    if getmetatable(result) == MailError and result.code and result.code ~= 421 then
+        slot.reusable = catch command(conn, "RSET", "RSET", 2)
+    end
+
+    error(result, 0)
+end
+
+-- The body of the detached coroutine that sends one message. It returns
+-- whether the message went out, then the result or the error.
+local function work(slot, job)
+    local held <close> = slot
+    return catch deliver(slot, job)
+end
+
+-- Closes the coroutine of a `send` whose caller was cancelled.
+local Cancel = {}
+
+Cancel.__close = function(guard)
+    local slot = guard.slot
+
+    if status(slot.job) ~= "dead" then
+        close(slot.job)
+    end
+
+    Slot.__close(slot)
+end
+
+-- Returns an idle connection, or false after reserving the place of a new
+-- one. With every connection busy it waits for a message to finish.
+local function acquire(client)
+    while true do
+        if client.closed then
+            fail("the client is closed")
+        end
+
+        local idle = client.idle
+
+        if #idle > 0 then
+            return remove(idle)
+        end
+
+        if client.count < client.max then
+            client.count = client.count + 1
+            return false
+        end
+
+        resume(client.jobs[1])
+    end
+end
+
+-- Returns the bytes of a raw message with every line end written as CRLF,
+-- whether a byte is outside ASCII, and the identifier in its header.
+local function prepare_raw(raw)
+    local text, bytes
+
+    if type(raw) == "string" then
+        text = normalize(raw)
+        bytes = vector.fromstring(text)
+    else
+        text = normalize(transcode(raw, "latin1", "utf-8"))
+        bytes = transcode(text, "utf-8", "latin1")
+    end
+
+    local head = `\n$(sub(text, 1, (find(text, "\r\n\r\n", 1, true) or #text)))`
+    local message_id = match(head, "\n[Mm][Ee][Ss][Ss][Aa][Gg][Ee]%-[Ii][Dd]:%s*(<[^<>\r\n]*>)")
+    return bytes, find(text, "[^\0-\127]") ~= nil, message_id
+end
+
+return {
+    command = command,
+    drop = drop,
+    stuff = stuff,
+    Slot = Slot,
+    work = work,
+    Cancel = Cancel,
+    acquire = acquire,
+    prepare_raw = prepare_raw,
+}
